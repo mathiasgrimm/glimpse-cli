@@ -178,11 +178,13 @@ test('the reusable workflows only run for their event, one at a time per destina
 ]);
 
 test('the reusable workflows run their steps in a safe order and never past a failure', function (string $file, array $order) {
-    $job = workflowJob(workflow($file));
+    $workflow = workflow($file);
+    $job = workflowJob($workflow);
     $steps = $job['steps'];
 
     // The tests run every script from the workspace, so the job must too.
     expect(array_map(workflowStepId(...), $steps))->toBe($order)
+        ->and($workflow)->not->toHaveKey('defaults')
         ->and($job)->not->toHaveKey('defaults');
 
     foreach ($steps as $step) {
