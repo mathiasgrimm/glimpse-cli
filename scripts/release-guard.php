@@ -55,6 +55,10 @@ function updateMajorTag(string $version, bool $rollback): void
 {
     $major = explode('.', $version)[0];
 
+    // The release comes first: its tag is locked once it is published and
+    // immutable, so the refs read after it are the ones it was made from.
+    $digest = releaseDigest($version);
+
     // An annotated tag has a second, peeled entry (^{}) with its commit.
     $refs = remoteRefs([
         'refs/heads/main',
@@ -65,8 +69,6 @@ function updateMajorTag(string $version, bool $rollback): void
     $commit = $refs["refs/tags/$version^{}"] ?? $refs["refs/tags/$version"] ?? null;
     $oldTag = $refs["refs/tags/$major"] ?? null;
     $oldCommit = $refs["refs/tags/$major^{}"] ?? $oldTag;
-
-    $digest = releaseDigest($version);
 
     if ($commit === null) {
         refuse("The tag $version does not exist on origin.");
@@ -112,8 +114,10 @@ function updateMajorTag(string $version, bool $rollback): void
  */
 function releaseDigest(string $version): string
 {
+    // Without --repo, GH_REPO or gh's default repository could answer instead.
+    $origin = trim(output(['git', 'remote', 'get-url', 'origin'], 'Could not read the URL of origin'));
     $release = json_decode(output(
-        ['gh', 'release', 'view', $version, '--json', 'isDraft,isPrerelease,isImmutable,tagName,assets'],
+        ['gh', 'release', 'view', $version, '--repo', $origin, '--json', 'isDraft,isPrerelease,isImmutable,tagName,assets'],
         "Could not read the release $version",
     ), true);
 

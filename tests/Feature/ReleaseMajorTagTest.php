@@ -1,6 +1,7 @@
 <?php
 
 use Humbug\SelfUpdate\VersionParser;
+use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 
 // A real repository with a local bare remote, released up to v1.1.0, which is
@@ -27,8 +28,10 @@ beforeEach(function () {
         }
 
         $version = $arguments[2] ?? '';
+        $repository = $arguments[4] ?? '';
 
-        if ($arguments !== ['release', 'view', $version, '--json', 'isDraft,isPrerelease,isImmutable,tagName,assets']) {
+        if ($arguments !== ['release', 'view', $version, '--repo', $repository, '--json', 'isDraft,isPrerelease,isImmutable,tagName,assets']
+            || realpath($repository) !== $home.'/remote.git') {
             fwrite(STDERR, "unexpected arguments\n");
             exit(2);
         }
@@ -42,7 +45,9 @@ beforeEach(function () {
         PHP);
     file_put_contents($this->configHome.'/bin/composer', <<<'SH'
         #!/bin/sh
-        echo "composer $*" >> "$(dirname "$0")/../commands.log"
+        home="$(dirname "$0")/.."
+        echo "composer $*" >> "$home/commands.log"
+        [ ! -f "$home/race.sh" ] || sh "$home/race.sh"
         SH);
     chmod($this->configHome.'/bin/gh', 0755);
     chmod($this->configHome.'/bin/composer', 0755);
@@ -199,6 +204,35 @@ test('the major tag moves to the release commit from any branch and with a dirty
         ->and(releaseGit('rev-parse', 'v1'))->toBe($this->first);
 });
 
+test('the major tag moves to a release commit that this clone does not have yet', function () {
+    $clone = $this->configHome.'/clone';
+    releaseGit('clone', '-q', releaseRemote(), $clone);
+    file_put_contents($clone.'/builds/glimpse', 'v1.2.0');
+    releaseGit('-C', $clone, 'commit', '-qam', 'v1.2.0');
+    releaseGit('-C', $clone, 'push', 'origin', 'main', 'HEAD:refs/tags/v1.2.0');
+    publishRelease('v1.2.0');
+
+    $process = releaseMake('update-major-tag', 'VERSION=v1.2.0');
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(releaseRefs()['refs/tags/v1'])->toBe(releaseGit('-C', $clone, 'rev-parse', 'HEAD'));
+});
+
+test('a version tag that moves before its release is published counts at its last commit', function () {
+    releaseVersion('v1.2.0');
+    releaseGit('commit', '--allow-empty', '-qm', 'Same binary, other workflows');
+    releaseGit('push', 'origin', 'main');
+    $published = releaseGit('rev-parse', 'HEAD');
+    file_put_contents($this->configHome.'/race.sh', sprintf(
+        'git --git-dir=%s update-ref refs/tags/v1.2.0 %s', escapeshellarg(releaseRemote()), $published,
+    ));
+
+    $process = releaseMake('update-major-tag', 'VERSION=v1.2.0');
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(releaseRefs()['refs/tags/v1'])->toBe($published);
+});
+
 test('a new major gets its own tag and leaves the others alone', function () {
     $commit = releaseVersion('v2.0.0');
     releaseGit('push', 'origin', 'main');
@@ -323,7 +357,7 @@ test('the major tag refuses a release commit without a build', function () {
 test('the major tag refuses when the remote cannot be read', function () {
     releaseVersion('v1.2.0');
     releaseGit('push', 'origin', 'main');
-    releaseGit('remote', 'set-url', 'origin', $this->configHome.'/missing.git');
+    releaseGit('config', 'remote.origin.uploadpack', 'false');
 
     expectReleaseRefusal(['update-major-tag', 'VERSION=v1.2.0'], 'Could not read origin');
     expectReleaseRefusal(['release', 'VERSION=v1.3.0'], 'Could not read origin');
@@ -334,6 +368,7 @@ test('the major tag goes back only with ROLLBACK=1', function () {
 
     expectReleaseRefusal(['update-major-tag', 'VERSION=v1.0.0'], 'add ROLLBACK=1 to go back');
     expectReleaseRefusal(['update-major-tag', 'VERSION=v1.0.0', 'ROLLBACK=0'], 'add ROLLBACK=1 to go back');
+    expectReleaseRefusal(['update-major-tag', 'VERSION=v1.0.0', 'ROLLBACK=no'], 'add ROLLBACK=1 to go back');
 
     $process = releaseMake('update-major-tag', 'VERSION=v1.0.0', 'ROLLBACK=1');
 
@@ -357,10 +392,13 @@ test('a major tag that changes while it is checked is left alone', function (str
     releaseVersion($version);
     releaseGit('push', 'origin', 'main');
     $refs = releaseRefs();
-    file_put_contents($this->configHome.'/race.sh', sprintf(
-        'git --git-dir=%s update-ref refs/tags/%s %s',
-        escapeshellarg(releaseRemote()), $major, $this->first,
+
+    // A git that lets somebody else change the tag just before the push.
+    file_put_contents($this->configHome.'/bin/git', sprintf(
+        "#!/bin/sh\n[ \"\$1\" != push ] || %1\$s --git-dir=%2\$s update-ref refs/tags/%3\$s %4\$s\nexec %1\$s \"\$@\"\n",
+        escapeshellarg((string) (new ExecutableFinder)->find('git')), escapeshellarg(releaseRemote()), $major, $this->first,
     ));
+    chmod($this->configHome.'/bin/git', 0755);
 
     $process = releaseMake('update-major-tag', 'VERSION='.$version, 'ROLLBACK='.$rollback);
 
@@ -416,24 +454,47 @@ test('every accepted prerelease is unstable for self-update', function () {
 });
 
 test('a release is built and published without moving the major tag', function (string $version, bool $prerelease) {
+    // A bare push would follow all of this and publish or overwrite major tags.
+    releaseGit('tag', 'v1', $this->first);
+    releaseGit('tag', '-a', '-m', 'Not pushed', 'v2', $this->first);
+    releaseGit('config', 'push.followTags', 'true');
+    releaseGit('config', '--add', 'remote.origin.push', 'refs/heads/main');
+    releaseGit('config', '--add', 'remote.origin.push', '+refs/tags/v1');
+    $refs = releaseRefs();
+
     $process = releaseMake('release', 'VERSION='.$version);
     $commit = releaseGit('rev-parse', 'HEAD');
 
     expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
         ->and($commit)->not->toBe($this->current)
         ->and(releaseGit('log', '-1', '--format=%s'))->toBe('Build '.$version)
-        ->and(releaseRefs()['refs/heads/main'])->toBe($commit)
-        ->and(releaseRefs()['refs/tags/v1'])->toBe($this->current)
+        ->and(releaseRefs())->toEqual(['refs/heads/main' => $commit] + $refs)
         ->and(array_map(trim(...), explode("\n", trim(releaseCommands()))))->toBe([
             'composer install --no-interaction',
             'composer test',
             'glimpse app:build glimpse --build-version='.$version,
-            "gh release create $version builds/glimpse --title $version --generate-notes --target $commit".($prerelease ? ' --prerelease' : ''),
+            "gh release create $version builds/glimpse --repo ".releaseRemote()." --title $version --generate-notes --target $commit".($prerelease ? ' --prerelease' : ''),
         ])
         ->and($process->getOutput())->toContain("Released $version at commit $commit.")
         ->and($process->getOutput())->toContain('try the workflows live at that commit')
         ->and(str_contains($process->getOutput(), 'make update-major-tag VERSION='.$version))->toBe(! $prerelease);
 })->with([['v1.2.0', false], ['v1.2.0-rc.1', true]]);
+
+test('a release does not overwrite a main that moved while it was built', function () {
+    $other = releaseGit('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'Pushed by somebody else');
+    releaseGit('push', 'origin', $other.':refs/heads/other');
+    $refs = releaseRefs();
+    file_put_contents($this->configHome.'/race.sh', sprintf(
+        'git --git-dir=%s update-ref refs/heads/main %s', escapeshellarg(releaseRemote()), $other,
+    ));
+
+    $process = releaseMake('release', 'VERSION=v1.2.0');
+
+    expect($process->isSuccessful())->toBeFalse($process->getOutput())
+        ->and(releaseRefs())->toEqual(['refs/heads/main' => $other] + $refs)
+        ->and(releaseCommands())->toContain('glimpse app:build')
+        ->and(releaseCommands())->not->toContain('gh release create');
+});
 
 test('a release is refused before it builds, commits or pushes anything', function (Closure $arrange, string $message) {
     $arrange->call($this);
@@ -470,5 +531,22 @@ test('a release is refused before it builds, commits or pushes anything', functi
     'another branch' => [
         fn () => releaseGit('checkout', '-q', '-b', 'topic'),
         'Releases are cut from main.',
+    ],
+    'dirty tree' => [
+        fn () => file_put_contents(workspace().'/untracked.txt', 'Not committed'),
+        'Working tree is dirty',
+    ],
+    // The real file, so the check has to know how the constant is written.
+    'empty public token' => [
+        function () {
+            mkdir(workspace().'/app/Glimpse', 0755, true);
+            file_put_contents(workspace().'/app/Glimpse/Config.php', preg_replace(
+                "/(PUBLIC_TOKEN = ')[^']+'/", "$1'", (string) file_get_contents(base_path('app/Glimpse/Config.php')),
+            ));
+            releaseGit('add', 'app');
+            releaseGit('commit', '-qm', 'Empty the token');
+            releaseGit('push', 'origin', 'main');
+        },
+        'Config::PUBLIC_TOKEN is empty.',
     ],
 ]);

@@ -98,9 +98,11 @@ Run it on an up-to-date `main`, with a version that has no tag yet. It runs the 
 
 ```bash
 php glimpse app:build glimpse --build-version=vX.Y.Z
-git add builds/glimpse && git commit -m "Build vX.Y.Z" && git push
-gh release create vX.Y.Z builds/glimpse --title vX.Y.Z --generate-notes
+git add builds/glimpse && git commit -m "Build vX.Y.Z" && git push origin main
+gh release create vX.Y.Z builds/glimpse --title vX.Y.Z --generate-notes --target "$(git rev-parse HEAD)"
 ```
+
+If a release stops midway, do not finish it by hand. Look on GitHub for a release or a draft of that version. A published release is complete, so go on with the next step. Delete a draft. Then get a clean `main` that is equal to `origin/main`: restore `builds/glimpse` if it is not committed yet, or push the build commit. Run `make release` again with the same version. It adds another build commit, because two builds of the same source are not byte-identical.
 
 Other repositories call the workflows at the major tag, such as `v1`. A release does not move it. First try the workflows live at the release commit, which `make release` prints. Then move the tag:
 

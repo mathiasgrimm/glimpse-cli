@@ -18,8 +18,9 @@
 # check-version has seen it. The guard script reads it from the environment.
 override VERSION := $(value VERSION)
 
-# ROLLBACK counts only on the make command line: a value left in the shell by an
-# earlier rollback must not switch off the forward-only check.
+# Ignore a ROLLBACK environment variable, also with make -e: a value left in the
+# shell by an earlier rollback must not switch off the forward-only check. Make
+# treats ROLLBACK=1 inside MAKEFLAGS as its command line, so that still counts.
 ifneq ($(origin ROLLBACK),command line)
 override ROLLBACK :=
 endif
@@ -59,8 +60,10 @@ release: check-version check-public-token
 	$(MAKE) build VERSION=$(VERSION)
 	git add builds/glimpse
 	git commit -m "Build $(VERSION)"
-	git push
-	gh release create $(VERSION) builds/glimpse --title $(VERSION) --generate-notes --target "$$(git rev-parse HEAD)" $(if $(findstring -,$(VERSION)),--prerelease)
+	# Name the branch: a bare push also sends what push.followTags and
+	# remote.origin.push are configured to send, which can include a major tag.
+	git push --no-follow-tags origin refs/heads/main:refs/heads/main
+	gh release create $(VERSION) builds/glimpse --repo "$$(git remote get-url origin)" --title $(VERSION) --generate-notes --target "$$(git rev-parse HEAD)" $(if $(findstring -,$(VERSION)),--prerelease)
 	@echo "Released $(VERSION) at commit $$(git rev-parse HEAD). The major tag has not moved."
 	@echo "Next, try the workflows live at that commit."
 	@$(if $(findstring -,$(VERSION)),echo "The major tag never moves to a prerelease.",echo "Then run: make update-major-tag VERSION=$(VERSION)")
