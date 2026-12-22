@@ -31,12 +31,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Set up PHP and cpx
+      - name: Set up PHP
         uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
         with:
           php-version: '8.5'
-          tools: cpx/cpx
+          tools: none
           coverage: none
+
+      # The CLI comes from the commit of this workflow file, so pinning the
+      # workflow pins the CLI too.
+      - name: Fetch the CLI of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: .glimpse-workflow
+          sparse-checkout: builds/glimpse
+          sparse-checkout-cone-mode: false
+
+      # Leave nothing in the workspace: it becomes the checkout that is
+      # scanned and committed.
+      - name: Move the CLI out of the workspace
+        shell: bash
+        run: |
+          if [[ ! -f .glimpse-workflow/builds/glimpse ]]; then
+            echo '::error::The commit of this workflow has no builds/glimpse.'
+            exit 1
+          fi
+          mv .glimpse-workflow/builds/glimpse "$RUNNER_TEMP/glimpse"
+          rm -rf .glimpse-workflow
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,7 +86,7 @@ jobs:
           if [[ -n "$GLIMPSE_QUALITY" ]]; then
             args+=(--quality="$GLIMPSE_QUALITY")
           fi
-          cpx --skip-local mathiasgrimm/glimpse-cli:^1.8 "${args[@]}"
+          php "$RUNNER_TEMP/glimpse" "${args[@]}"
 
       # In Settings → Actions → General → Workflow permissions, enable
       # "Allow GitHub Actions to create and approve pull requests".

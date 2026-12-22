@@ -48,24 +48,48 @@ jobs:
             core.exportVariable('GLIMPSE_SKIP_SOURCE', source[1]);
             core.exportVariable('GLIMPSE_SKIP_PATH', path);
 
+      # The CLI comes from the commit of this workflow file, so pinning the
+      # workflow pins the CLI too.
+      - name: Fetch the CLI of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: .glimpse-workflow
+          sparse-checkout: builds/glimpse
+          sparse-checkout-cone-mode: false
+
+      # Leave nothing in the workspace: it becomes the checkout that is
+      # scanned and committed.
+      - name: Move the CLI out of the workspace
+        shell: bash
+        run: |
+          if [[ ! -f .glimpse-workflow/builds/glimpse ]]; then
+            echo '::error::The commit of this workflow has no builds/glimpse.'
+            exit 1
+          fi
+          mv .glimpse-workflow/builds/glimpse "$RUNNER_TEMP/glimpse"
+          rm -rf .glimpse-workflow
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.request.outputs.head }}
           fetch-depth: 0
 
-      - name: Set up PHP and cpx
+      - name: Set up PHP
         uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
         with:
           php-version: '8.5'
-          tools: cpx/cpx
+          tools: none
           coverage: none
 
-      # Use the published CLI, never an executable from the checked-out PR.
+      # Run the CLI fetched above, never an executable from the checked-out PR.
       - name: Restore the image and commit its skip entry
         shell: bash
         run: |
           git merge-base --is-ancestor "$GLIMPSE_SKIP_SOURCE" HEAD
-          cpx --skip-local mathiasgrimm/glimpse-cli:^1.8 skip --from="$GLIMPSE_SKIP_SOURCE" -- "$GLIMPSE_SKIP_PATH"
+          php "$RUNNER_TEMP/glimpse" skip --from="$GLIMPSE_SKIP_SOURCE" -- "$GLIMPSE_SKIP_PATH"
           git --literal-pathspecs add -- "$GLIMPSE_SKIP_PATH" .glimpse-baseline.json
           if ! git diff --cached --quiet; then
             git -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Skip image optimization'

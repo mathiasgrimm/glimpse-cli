@@ -54,6 +54,19 @@ function workflowStepId(array $step): string
 }
 
 /**
+ * The steps of a workflow's job with the given action or name, in order.
+ *
+ * @param  array<string, mixed>  $workflow
+ * @return non-empty-list<array<string, mixed>>
+ */
+function workflowSteps(array $workflow, string $id): array
+{
+    $steps = array_filter(workflowJob($workflow)['steps'], fn (array $step): bool => workflowStepId($step) === $id);
+
+    return array_values($steps) ?: throw new RuntimeException("The workflow has no step [{$id}].");
+}
+
+/**
  * The first step of a workflow's job with the given action or name.
  *
  * @param  array<string, mixed>  $workflow
@@ -61,13 +74,21 @@ function workflowStepId(array $step): string
  */
 function workflowStep(array $workflow, string $id): array
 {
-    foreach (workflowJob($workflow)['steps'] as $step) {
-        if (workflowStepId($step) === $id) {
-            return $step;
-        }
-    }
+    return workflowSteps($workflow, $id)[0];
+}
 
-    throw new RuntimeException("The workflow has no step [{$id}].");
+/**
+ * The inputs of the two checkouts of a reusable workflow: first the CLI,
+ * then the repository of the caller.
+ *
+ * @return array{cli: array<string, mixed>, caller: array<string, mixed>}
+ */
+function workflowCheckouts(string $file): array
+{
+    $steps = workflowSteps(workflow($file), 'actions/checkout');
+    expect($steps)->toHaveCount(2);
+
+    return ['cli' => $steps[0]['with'], 'caller' => $steps[1]['with']];
 }
 
 /**
@@ -86,24 +107,24 @@ function resolveExpressions(string $value, array $context): string
 }
 
 /**
- * Put a fake cpx on the PATH of the workflow scripts. It starts PHP from a
- * bash script because a shebang cannot hold a PHP path with a space in it,
- * and it only accepts the published package as the workflows request it.
+ * The environment of a step that runs the CLI: the given script in place of
+ * the PHAR, and the PHP of this test run as php. That is a bash script
+ * because a symlink would change where PHP looks for its configuration.
+ *
+ * @return array{PATH: string, RUNNER_TEMP: string}
  */
-function fakeCpx(string $script): string
+function runnerWithCli(string $script): array
 {
-    $directory = test()->configHome.'/bin';
-    mkdir($directory, 0755, true);
-    file_put_contents($directory.'/cpx', implode("\n", [
-        '#!/bin/bash',
-        '[[ "$1" == --skip-local && "$2" == "mathiasgrimm/glimpse-cli:^1.8" ]] || exit 64',
-        'shift 2',
-        'exec '.escapeshellarg(PHP_BINARY).' '.escapeshellarg($script).' "$@"',
-        '',
-    ]));
-    chmod($directory.'/cpx', 0755);
+    $bin = test()->configHome.'/bin';
+    mkdir($bin, 0755, true);
+    file_put_contents($bin.'/php', "#!/bin/bash\nexec ".escapeshellarg(PHP_BINARY).' "$@"'."\n");
+    chmod($bin.'/php', 0755);
 
-    return $directory.':'.getenv('PATH');
+    $temp = test()->configHome.'/runner temp';
+    mkdir($temp);
+    symlink($script, $temp.'/glimpse');
+
+    return ['PATH' => $bin.':'.getenv('PATH'), 'RUNNER_TEMP' => $temp];
 }
 
 test('external actions are pinned to a commit with a version comment', function (string $yaml) {
@@ -157,19 +178,27 @@ test('the reusable workflows only run for their event, one at a time per destina
 ]);
 
 test('the reusable workflows run their steps in a safe order and never past a failure', function (string $file, array $order) {
-    $steps = workflowJob(workflow($file))['steps'];
+    $workflow = workflow($file);
+    $job = workflowJob($workflow);
+    $steps = $job['steps'];
 
-    expect(array_map(workflowStepId(...), $steps))->toBe($order);
+    // The tests run every script from the workspace, so the job must too.
+    expect(array_map(workflowStepId(...), $steps))->toBe($order)
+        ->and($workflow)->not->toHaveKey('defaults')
+        ->and($job)->not->toHaveKey('defaults');
 
     foreach ($steps as $step) {
         // Values reach scripts through the environment, never as source code.
         expect($step)->not->toHaveKey('if')
             ->and($step)->not->toHaveKey('continue-on-error')
+            ->and($step)->not->toHaveKey('working-directory')
             ->and(($step['run'] ?? '').($step['with']['script'] ?? ''))->not->toContain('${{');
     }
 })->with([
     ['optimize-images.yml', [
         'shivammathur/setup-php',
+        'actions/checkout',
+        'Move the CLI out of the workspace',
         'actions/checkout',
         'Remember the original commit',
         'Check and optimize reported images',
@@ -178,32 +207,79 @@ test('the reusable workflows run their steps in a safe order and never past a fa
     ['skip-image.yml', [
         'actions/github-script',
         'actions/checkout',
+        'Move the CLI out of the workspace',
+        'actions/checkout',
         'shivammathur/setup-php',
         'Restore the image and commit its skip entry',
         'actions/github-script',
     ]],
 ]);
 
-test('the reusable workflows set up cpx with PHP 8.5', function (string $file) {
+test('the reusable workflows set up PHP 8.5 without any tools', function (string $file) {
     expect(workflowStep(workflow($file), 'shivammathur/setup-php')['with'])
-        ->toMatchArray(['php-version' => '8.5', 'tools' => 'cpx/cpx'])
-        ->and(file_get_contents(base_path('.github/workflows/'.$file)))
-        ->not->toContain('composer global', 'jq ', '--quality=85');
+        ->toBeMapping(['php-version' => '8.5', 'tools' => 'none', 'coverage' => 'none']);
 })->with(['optimize-images.yml', 'skip-image.yml']);
 
+test('the reusable workflows download no CLI and only mention cpx in the PR body', function (string $file) {
+    // People still run this command from the PR body on their own machines.
+    $yaml = str_replace('`cpx mathiasgrimm/glimpse-cli skip path/to/image.png', '', file_get_contents(base_path('.github/workflows/'.$file)), $count);
+
+    expect($count)->toBe($file === 'optimize-images.yml' ? 1 : 0);
+    // One at a time: a negated toContain() passes as soon as one is absent.
+    foreach (['cpx', 'composer', 'jq ', '--quality=85'] as $text) {
+        expect(strtolower($yaml))->not->toContain($text);
+    }
+})->with(['optimize-images.yml', 'skip-image.yml']);
+
+test('the reusable workflows fetch only the CLI, from their own commit and without keeping the token', function (string $file) {
+    expect(workflowCheckouts($file)['cli'])->toBeMapping([
+        'repository' => '${{ job.workflow_repository }}',
+        'ref' => '${{ job.workflow_sha }}',
+        'persist-credentials' => false,
+        'path' => '.glimpse-workflow',
+        'sparse-checkout' => 'builds/glimpse',
+        'sparse-checkout-cone-mode' => false,
+    ])->and(base_path('builds/glimpse'))->toBeFile();
+})->with(['optimize-images.yml', 'skip-image.yml']);
+
+test('the reusable workflows move the CLI out of the workspace and fail without it', function (string $file, bool $present) {
+    chdirWorkspace();
+    $checkout = workspace().'/'.workflowCheckouts($file)['cli']['path'];
+    mkdir($checkout.'/.git', 0755, true);
+    file_put_contents($checkout.'/.git/config', '');
+    if ($present) {
+        mkdir($checkout.'/builds');
+        file_put_contents($checkout.'/builds/glimpse', 'The PHAR');
+    }
+    $temp = $this->configHome.'/runner temp';
+    mkdir($temp);
+
+    $step = workflowStep(workflow($file), 'Move the CLI out of the workspace');
+    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), ['RUNNER_TEMP' => $temp]);
+    $process->run();
+
+    expect($step['shell'])->toBe('bash')
+        ->and($process->getExitCode())->toBe($present ? 0 : 1, $process->getErrorOutput());
+    if ($present) {
+        expect(file_get_contents($temp.'/glimpse'))->toBe('The PHAR')
+            ->and(array_diff(scandir(workspace()), ['.', '..']))->toBe([]);
+    } else {
+        expect($process->getOutput())->toContain('::error::The commit of this workflow has no builds/glimpse.')
+            ->and(file_exists($temp.'/glimpse'))->toBeFalse();
+    }
+})->with(['optimize-images.yml', 'skip-image.yml'])->with(['present' => true, 'missing' => false]);
+
 test('the optimization workflow checks out the destination branch without keeping the token', function () {
-    expect(workflowStep(workflow('optimize-images.yml'), 'actions/checkout')['with'])->toBeMapping([
+    expect(workflowCheckouts('optimize-images.yml')['caller'])->toBeMapping([
         'ref' => 'refs/heads/${{ github.event.pull_request.base.ref }}',
         'persist-credentials' => false,
     ]);
 });
 
 test('the skip workflow checks out the validated commit with its history', function () {
-    $workflow = workflow('skip-image.yml');
-
     // The restore step pushes, so this checkout keeps its credentials.
-    expect(workflowStep($workflow, 'actions/github-script')['id'])->toBe('request')
-        ->and(workflowStep($workflow, 'actions/checkout')['with'])->toBeMapping([
+    expect(workflowStep(workflow('skip-image.yml'), 'actions/github-script')['id'])->toBe('request')
+        ->and(workflowCheckouts('skip-image.yml')['caller'])->toBeMapping([
             'ref' => '${{ steps.request.outputs.head }}',
             'fetch-depth' => 0,
         ]);
@@ -252,8 +328,7 @@ test('the optimization workflow runs check --fix and preserves its exit status',
         'inputs.threshold' => $threshold,
     ]), $step['env']);
 
-    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), $env + [
-        'PATH' => fakeCpx(base_path('tests/Fixtures/WorkflowGlimpse.php')),
+    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), $env + runnerWithCli(base_path('tests/Fixtures/WorkflowGlimpse.php')) + [
         'WORKFLOW_CALLS' => $this->configHome.'/calls',
         'WORKFLOW_STATUS' => (string) $status,
     ]);
@@ -412,8 +487,7 @@ test('the restore step commits only the selected image and baseline and refuses 
     file_put_contents(workspace().'/unrelated.txt', 'Do not commit');
 
     $step = workflowStep(workflow('skip-image.yml'), 'Restore the image and commit its skip entry');
-    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), [
-        'PATH' => fakeCpx(base_path('glimpse')),
+    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), runnerWithCli(base_path('glimpse')) + [
         'GLIMPSE_SKIP_SOURCE' => $source,
         'GLIMPSE_SKIP_HEAD' => $head,
         'GLIMPSE_SKIP_BRANCH' => $branch,
