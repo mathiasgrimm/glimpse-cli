@@ -94,13 +94,29 @@ composer test        # Pint (check), PHPStan, and the Pest suite
 make release VERSION=vX.Y.Z
 ```
 
-This runs the test suite, compiles the PHAR, commits `builds/glimpse`, pushes, and creates the GitHub release with the binary attached, the equivalent of:
+Run it on an up-to-date `main`, with a version that has no tag yet. It runs the test suite, compiles the PHAR, commits `builds/glimpse`, pushes, and creates the GitHub release with the binary attached, the equivalent of:
 
 ```bash
 php glimpse app:build glimpse --build-version=vX.Y.Z
 git add builds/glimpse && git commit -m "Build vX.Y.Z" && git push
 gh release create vX.Y.Z builds/glimpse --title vX.Y.Z --generate-notes
 ```
+
+Other repositories call the workflows at the major tag, such as `v1`. A release does not move it. First try the workflows live at the release commit, which `make release` prints. Then move the tag:
+
+```bash
+make update-major-tag VERSION=vX.Y.Z
+```
+
+This only accepts a published, immutable, stable release whose commit is on `main` and contains the released binary. It prints the old and the new commit. To go back to an older release:
+
+```bash
+make update-major-tag VERSION=vX.Y.Z ROLLBACK=1
+```
+
+For a prerelease, use a version such as `vX.Y.Z-rc.1` (`alpha`, `beta` or `rc`). `self-update` and the major tag ignore prereleases.
+
+Repository rules protect `main` and the version tags.
 
 `self-update` discovers versions through Packagist and downloads the `glimpse` PHAR attached to the GitHub release of the matching tag, so the release must carry the binary as an asset under exactly that name. Committing the fresh build keeps `composer global require` working (composer's `bin` points at `builds/glimpse`) and lets pre-0.1.1 installs, which download `builds/glimpse` from the tag itself, still update.
 
