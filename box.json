@@ -53,7 +53,8 @@
                 "ta-tikoma/phpunit-architecture-test",
                 "theseer/tokenizer",
                 "webmozart/assert"
-            ]
+            ],
+            "notPath": ["/^bin\\//"]
         }
     ],
     "files": [

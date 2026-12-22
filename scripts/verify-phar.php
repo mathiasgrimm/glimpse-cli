@@ -1,7 +1,8 @@
 <?php
 
 /**
- * Fails when the built phar contains a package that box.json excludes.
+ * Fails when the built phar contains a package that box.json excludes, or
+ * Composer's vendor/bin launchers.
  *
  * Box config mistakes fail silently: exclude-dev-files is a no-op with an
  * explicit directories config, and blacklist ignores directory entries, which
@@ -50,9 +51,15 @@ if (! copy($pharPath, $copy)) {
 
 try {
     $bundled = [];
+    $launchers = [];
 
     foreach (new RecursiveIteratorIterator(new Phar($copy)) as $file) {
         $path = str_replace('\\', '/', $file->getPathname());
+
+        // Only the top-level vendor/bin: packages may ship their own bin.
+        if (str_contains($path, '.phar/vendor/bin/')) {
+            $launchers[] = $file->getFilename();
+        }
 
         foreach ($excludes as $exclude) {
             if (str_contains($path, '/vendor/'.$exclude.'/')) {
@@ -69,4 +76,9 @@ if ($bundled !== []) {
     exit(1);
 }
 
-echo 'builds/glimpse is clean: no excluded packages inside ('.count($excludes)." checked).\n";
+if ($launchers !== []) {
+    fwrite(STDERR, 'builds/glimpse contains vendor/bin launchers: '.implode(', ', $launchers)."\n");
+    exit(1);
+}
+
+echo 'builds/glimpse is clean: no vendor/bin and no excluded packages inside ('.count($excludes)." checked).\n";
