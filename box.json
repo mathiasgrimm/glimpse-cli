@@ -49,6 +49,7 @@
                 "sebastian/type",
                 "sebastian/version",
                 "staabm/side-effects-detector",
+                "symfony/yaml",
                 "ta-tikoma/phpunit-architecture-test",
                 "theseer/tokenizer",
                 "webmozart/assert"

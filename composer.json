@@ -26,7 +26,8 @@
         "mockery/mockery": "^1.6.12",
         "pestphp/pest": "^3.8.4|^4.1.2",
         "phpstan/phpstan": "^2.2",
-        "symfony/finder": "^7.2"
+        "symfony/finder": "^7.2",
+        "symfony/yaml": "^7.2"
     },
     "suggest": {
         "ext-imagick": "Far tighter size estimates, plus AVIF and CMYK support, for the analyze command",
