@@ -17,6 +17,13 @@
 # Take VERSION literally, so make expands nothing inside it before
 # check-version has seen it. The guard script reads it from the environment.
 override VERSION := $(value VERSION)
+
+# ROLLBACK counts only on the make command line: a value left in the shell by an
+# earlier rollback must not switch off the forward-only check.
+ifneq ($(origin ROLLBACK),command line)
+override ROLLBACK :=
+endif
+
 export VERSION ROLLBACK
 
 test:

@@ -343,6 +343,16 @@ test('the major tag goes back only with ROLLBACK=1', function () {
         ->and(releaseRefs())->toEqual(['refs/tags/v1' => $this->first] + $refs);
 });
 
+test('ROLLBACK=1 in the environment does not let the major tag go back', function (string ...$make) {
+    $refs = releaseRefs();
+    $process = new Process([...$make, 'update-major-tag', 'VERSION=v1.0.0'], workspace(), ['ROLLBACK' => '1'] + releaseEnvironment());
+    $process->run();
+
+    expect($process->isSuccessful())->toBeFalse($process->getOutput())
+        ->and($process->getErrorOutput())->toContain('add ROLLBACK=1 to go back')
+        ->and(releaseRefs())->toBe($refs);
+})->with([['make'], ['make', '-e']]);
+
 test('a major tag that changes while it is checked is left alone', function (string $version, string $major, string $rollback) {
     releaseVersion($version);
     releaseGit('push', 'origin', 'main');
