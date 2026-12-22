@@ -67,8 +67,8 @@ class InitCommand extends Command
      * PHP and cpx are installed by setup-php in both workflow modes.
      *
      * The GLIMPSE_TOKEN secret is optional. When the env var is empty
-     * (fork pull requests never receive repository secrets, and a fresh
-     * repository may not have set it yet), the CLI falls back to its
+     * (fork pull requests do not receive repository secrets by default,
+     * and a fresh repository may not have set it yet), the CLI falls back to its
      * built-in public token, which supports image commands with shared
      * rate limits. A repository's own secret
      * gives higher limits.
@@ -100,8 +100,8 @@ class InitCommand extends Command
               - name: Check images
                 env:
                   # Optional. Without it (for example on fork pull requests, which
-                  # never receive secrets) the CLI uses its built-in public token,
-                  # which supports image commands with shared limits.
+                  # do not receive secrets by default) the CLI uses its built-in
+                  # public token, which supports image commands with shared limits.
                   GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }}
                 run: cpx --skip-local mathiasgrimm/glimpse-cli check .
 

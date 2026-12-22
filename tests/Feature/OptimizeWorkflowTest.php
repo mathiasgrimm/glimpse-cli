@@ -6,6 +6,19 @@ use Symfony\Component\Yaml\Yaml;
 use Tests\Fixtures\Images;
 
 /**
+ * Strictly equal, except that the order of the keys does not matter, as in
+ * YAML itself.
+ */
+expect()->extend('toBeMapping', function (array $expected) {
+    $actual = $this->value;
+    ksort($actual);
+    ksort($expected);
+    expect($actual)->toBe($expected);
+
+    return $this;
+});
+
+/**
  * A workflow file of this repository, parsed.
  *
  * @return array<string, mixed>
@@ -130,11 +143,11 @@ test('the reusable workflows only run for their event, one at a time per destina
     $job = workflowJob($workflow);
 
     expect(array_keys($workflow['on']))->toBe(['workflow_call'])
-        ->and($workflow['permissions'])->toBe(['contents' => 'write', 'pull-requests' => 'write'])
+        ->and($workflow['permissions'])->toBeMapping(['contents' => 'write', 'pull-requests' => 'write'])
         ->and($job)->not->toHaveKey('permissions')
         ->and($job)->not->toHaveKey('env')
         ->and($job['if'])->toBe($condition)
-        ->and($job['concurrency'])->toBe([
+        ->and($job['concurrency'])->toBeMapping([
             'group' => 'glimpse-optimize-${{ github.event.pull_request.base.ref }}',
             'cancel-in-progress' => false,
         ]);
@@ -179,7 +192,7 @@ test('the reusable workflows set up cpx with PHP 8.5', function (string $file) {
 })->with(['optimize-images.yml', 'skip-image.yml']);
 
 test('the optimization workflow checks out the destination branch without keeping the token', function () {
-    expect(workflowStep(workflow('optimize-images.yml'), 'actions/checkout')['with'])->toBe([
+    expect(workflowStep(workflow('optimize-images.yml'), 'actions/checkout')['with'])->toBeMapping([
         'ref' => 'refs/heads/${{ github.event.pull_request.base.ref }}',
         'persist-credentials' => false,
     ]);
@@ -190,7 +203,7 @@ test('the skip workflow checks out the validated commit with its history', funct
 
     // The restore step pushes, so this checkout keeps its credentials.
     expect(workflowStep($workflow, 'actions/github-script')['id'])->toBe('request')
-        ->and(workflowStep($workflow, 'actions/checkout')['with'])->toBe([
+        ->and(workflowStep($workflow, 'actions/checkout')['with'])->toBeMapping([
             'ref' => '${{ steps.request.outputs.head }}',
             'fetch-depth' => 0,
         ]);
@@ -199,7 +212,7 @@ test('the skip workflow checks out the validated commit with its history', funct
 test('the optimization workflow inputs and token are optional', function () {
     $call = workflow('optimize-images.yml')['on']['workflow_call'];
 
-    expect(array_keys($call['inputs']))->toBe(['quality', 'threshold']);
+    expect(array_keys($call['inputs']))->toEqualCanonicalizing(['quality', 'threshold']);
     foreach ($call['inputs'] as $input) {
         expect($input)->toMatchArray(['type' => 'string', 'required' => false, 'default' => '']);
     }
@@ -215,7 +228,9 @@ test('the optimization workflow records the commit it started from', function ()
 
     (new Process(['bash', '-e', '-c', $step['run']], workspace(), ['GITHUB_OUTPUT' => $this->configHome.'/output']))->mustRun();
 
-    expect($step['id'])->toBe('original')
+    // Without a shell of its own, the step runs in bash on the Linux runner.
+    expect($step)->not->toHaveKey('shell')
+        ->and($step['id'])->toBe('original')
         ->and(file_get_contents($this->configHome.'/output'))->toBe('sha='.$head);
 });
 
@@ -252,7 +267,8 @@ test('the optimization workflow runs check --fix and preserves its exit status',
         $expected[] = '--quality='.$quality;
     }
 
-    expect($process->getExitCode())->toBe($status, $process->getErrorOutput())
+    expect($step['shell'])->toBe('bash')
+        ->and($process->getExitCode())->toBe($status, $process->getErrorOutput())
         ->and(json_decode(file_get_contents($this->configHome.'/calls'), true))
         ->toBe(['arguments' => $expected, 'token' => 'personal-token'])
         ->and(file_exists(workspace().'/unsafe'))->toBeFalse();
@@ -264,6 +280,9 @@ test('the check-only workflow uses cpx and remains read-only', function () {
 
     expect($workflow['permissions'])->toBe(['contents' => 'read'])
         ->and($job)->not->toHaveKey('permissions')
+        ->and(array_map(workflowStepId(...), $job['steps']))
+        ->toBe(['shivammathur/setup-php', 'actions/checkout', 'Check images'])
+        ->and(InitCommand::WORKFLOW_TEMPLATE)->not->toContain('--fix')
         ->and(workflowStep($workflow, 'shivammathur/setup-php')['with'])
         ->toMatchArray(['php-version' => '8.5', 'tools' => 'cpx/cpx'])
         ->and(workflowStep($workflow, 'actions/checkout')['with'])->toBe(['persist-credentials' => false])
@@ -316,24 +335,26 @@ const github = { rest: {
     repos: { getCollaboratorPermissionLevel: respond({ owner: 'owner', repo: 'repo', username: 'writer' }, { permission }) },
 } };
 const outputs = {};
-const core = { setOutput: (key, value) => outputs[key] = value, exportVariable: (key, value) => outputs[key] = value };
+const variables = {};
+const core = { setOutput: (key, value) => outputs[key] = value, exportVariable: (key, value) => variables[key] = value };
 JS;
-    $process = new Process(['node', '--input-type=module', '-e', $harness."\nawait (async () => {\n".$script."\n})();\nprocess.stdout.write(JSON.stringify(outputs));", $scenario, $body]);
+    $process = new Process(['node', '--input-type=module', '-e', $harness."\nawait (async () => {\n".$script."\n})();\nprocess.stdout.write(JSON.stringify({ outputs, variables }));", $scenario, $body]);
     $process->run();
 
     expect($process->isSuccessful())->toBe($error === null, $process->getErrorOutput());
     if ($error === null) {
-        expect(json_decode($process->getOutput(), true))->toEqual([
-            'head' => str_repeat('a', 40),
-            'GLIMPSE_SKIP_HEAD' => str_repeat('a', 40),
-            'GLIMPSE_SKIP_BRANCH' => match ($scenario) {
-                'manual' => 'add-glimpse',
-                'branch' => 'feature',
-                default => 'automation/glimpse-main',
-            },
-            'GLIMPSE_SKIP_SOURCE' => str_repeat('b', 40),
-            'GLIMPSE_SKIP_PATH' => $scenario === 'newline' ? "images/a\n$(echo unsafe).png" : 'images/a space.png',
-        ]);
+        $result = json_decode($process->getOutput(), true);
+        expect($result['outputs'])->toBe(['head' => str_repeat('a', 40)])
+            ->and($result['variables'])->toBeMapping([
+                'GLIMPSE_SKIP_HEAD' => str_repeat('a', 40),
+                'GLIMPSE_SKIP_BRANCH' => match ($scenario) {
+                    'manual' => 'add-glimpse',
+                    'branch' => 'feature',
+                    default => 'automation/glimpse-main',
+                },
+                'GLIMPSE_SKIP_SOURCE' => str_repeat('b', 40),
+                'GLIMPSE_SKIP_PATH' => $scenario === 'newline' ? "images/a\n$(echo unsafe).png" : 'images/a space.png',
+            ]);
     } else {
         expect($process->getOutput())->toBe('')
             ->and($process->getErrorOutput())->toContain('Error: '.$error);
@@ -400,7 +421,8 @@ test('the restore step commits only the selected image and baseline and refuses 
     ]);
     $process->run();
 
-    expect($process->isSuccessful())->toBe(! $stale, $process->getErrorOutput())
+    expect($step['shell'])->toBe('bash')
+        ->and($process->isSuccessful())->toBe(! $stale, $process->getErrorOutput())
         ->and(file_get_contents(workspace().'/'.$name))->toBe(Images::png())
         ->and($git(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', 'HEAD']))
         ->toBe('.glimpse-baseline.json'."\0".$name)
