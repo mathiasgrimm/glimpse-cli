@@ -1527,7 +1527,7 @@ test('the PR shows the scores of its images and links to Glimpse Compare', funct
         ->toBe([[$blob(Images::png()), $blob(wasteful(Images::png())), 91.236, 43.7]]);
 
     $run->link();
-    $link = '**[Compare the images before and after in Glimpse Compare](https://glimpseimg.com/compare#owner/repo/pull/7)**';
+    $link = '**[Compare, approve or reject the images in Glimpse Compare](https://glimpseimg.com/compare#owner/repo/pull/7)**';
     expect($run->results['link'])->toBe('success')
         ->and($run->pulls[0]['body'])->toBe($link."\n\n".rtrim($body))
         ->and(array_values(array_filter($run->calls('gh'), fn (array $call): bool => $call[1] === 'repos/owner/repo/pulls/7')))
@@ -1598,7 +1598,7 @@ test('each image gets one comment with its scores, all in one review', function 
     $body = fn (string $scores, string $file, string $original): string => <<<MD
         **{$scores}** ({$size} B to {$newSize} B, {$saved} saved)
 
-        [Compare before and after](https://glimpseimg.com/compare#owner/repo/pull/7/{$file})
+        [Compare, approve or reject](https://glimpseimg.com/compare#owner/repo/pull/7/{$file})
 
         To keep the original image, reply `glimpse skip`.
 
