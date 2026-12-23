@@ -65,3 +65,32 @@ test('keyPrefix maps scan directories to root-relative key prefixes', function (
         ->and(Paths::keyPrefix(Paths::root(), workspace().'/sub\\deep'))->toBe('sub\\deep/')
         ->and(Paths::keyPrefix(Paths::root(), '/tmp'))->toBeNull();
 });
+
+test('sameFile compares the files, not the text of the paths', function () {
+    $photo = createImage('photo.png');
+    createImage('copy.png');
+    createImage('sub/photo.png');
+    chdirWorkspace();
+    symlink('photo.png', 'alias.png');
+    symlink('.', 'here');
+    link('photo.png', 'twin.png');
+
+    foreach (['photo.png', './photo.png', 'sub//../photo.png', $photo, 'alias.png', 'here/photo.png', 'twin.png'] as $path) {
+        expect(Paths::sameFile('photo.png', $path))->toBeTrue()
+            ->and(Paths::sameFile($path, 'photo.png'))->toBeTrue();
+    }
+
+    expect(Paths::sameFile('photo.png', 'copy.png'))->toBeFalse()
+        ->and(Paths::sameFile('photo.png', 'sub/photo.png'))->toBeFalse();
+});
+
+test('sameFile does not know when a path leads nowhere', function () {
+    createImage('photo.png');
+    chdirWorkspace();
+    symlink('missing.png', 'dangling.png');
+
+    expect(Paths::sameFile('photo.png', 'missing.png'))->toBeNull()
+        ->and(Paths::sameFile('missing.png', 'photo.png'))->toBeNull()
+        ->and(Paths::sameFile('photo.png', 'dangling.png'))->toBeNull()
+        ->and(Paths::sameFile('missing.png', 'missing.png'))->toBeNull();
+});

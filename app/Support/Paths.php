@@ -52,6 +52,38 @@ final class Paths
     }
 
     /**
+     * Whether two paths lead to one file on disk, however they are spelled:
+     * through a link, or in another letter case on a disk that ignores case.
+     * Null when the disk cannot tell, because a path does not resolve or the
+     * file system has no inode numbers. Compare with === so that an unknown
+     * answer never counts as the one that overwrites or deletes something.
+     */
+    public static function sameFile(string $first, string $second): ?bool
+    {
+        clearstatcache(true);
+
+        $firstReal = realpath($first);
+        $secondReal = realpath($second);
+
+        if ($firstReal === false || $secondReal === false) {
+            return null;
+        }
+
+        if ($firstReal === $secondReal) {
+            return true;
+        }
+
+        $firstStat = @stat($firstReal);
+        $secondStat = @stat($secondReal);
+
+        if ($firstStat === false || $secondStat === false || $firstStat['ino'] === 0 || $secondStat['ino'] === 0) {
+            return null;
+        }
+
+        return $firstStat['dev'] === $secondStat['dev'] && $firstStat['ino'] === $secondStat['ino'];
+    }
+
+    /**
      * Whether the path lies strictly inside the directory. Both are
      * expected to be canonical absolute paths; separators are normalized
      * before comparing.

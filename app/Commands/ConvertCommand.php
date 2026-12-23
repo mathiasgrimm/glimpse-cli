@@ -3,6 +3,7 @@
 namespace MathiasGrimm\GlimpseCli\Commands;
 
 use MathiasGrimm\GlimpseCli\Commands\Concerns\UpdatesBaseline;
+use MathiasGrimm\GlimpseCli\Support\Paths;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\Client;
 use MathiasGrimm\GlimpsePhp\ImageFormat;
@@ -39,8 +40,8 @@ class ConvertCommand extends GlimpseCommand
             if ($this->inPlace()) {
                 $target = $this->defaultOutputPath($input, null, $format->value);
 
-                if ($target !== $input && file_exists($target) && ! $this->option('force')) {
-                    throw new ApiException("{$target} already exists. Use --force to overwrite.");
+                if (Paths::sameFile($input, $target) !== true) {
+                    $this->refuseExistingTarget($target);
                 }
             }
 

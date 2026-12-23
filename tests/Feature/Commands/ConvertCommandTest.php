@@ -185,6 +185,18 @@ test('--in-place fails fast when the converted target already exists without --f
     Http::assertNothingSent();
 });
 
+test('--in-place fails fast only when the target is another file, however the path is spelled', function (string $input) {
+    chdirWorkspace();
+    fakeTransform('convert', 'png');
+    createImage('dir/photo.png');
+
+    $this->artisan('convert', ['input' => $input, '--format' => 'png', '--in-place' => true])
+        ->assertExitCode(0);
+
+    expect(scandir(workspace().'/dir'))->toBe(['.', '..', 'photo.png'])
+        ->and(file_get_contents(workspace().'/dir/photo.png'))->toBe(Images::jpg());
+})->with(['./dir/photo.png', 'dir//photo.png', 'dir/../dir/photo.png']);
+
 test('--in-place with --force overwrites the converted target and removes the input', function () {
     fakeTransform('convert', 'webp');
 

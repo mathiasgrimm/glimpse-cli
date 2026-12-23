@@ -6,6 +6,7 @@ use LaravelZero\Framework\Commands\Command;
 use MathiasGrimm\GlimpseCli\Commands\Concerns\GuardsApiErrors;
 use MathiasGrimm\GlimpseCli\Commands\Concerns\RetriesImageCalls;
 use MathiasGrimm\GlimpseCli\Glimpse\Config;
+use MathiasGrimm\GlimpseCli\Support\Paths;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\ImageResult;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -60,7 +61,9 @@ abstract class GlimpseCommand extends Command
 
     /**
      * Resolve the final output path, write the result to it, and remove the
-     * original when an in-place write changed the extension.
+     * original when an in-place write went to another file. An in-place
+     * result that resolves to the input file itself, whatever the two paths
+     * look like, is written to the input as it was given.
      */
     protected function writeResult(string $input, ?string $output, ?string $suffix, ImageResult $result): string
     {
@@ -72,19 +75,96 @@ abstract class GlimpseCommand extends Command
             return $path;
         }
 
-        $overwritingInput = $this->inPlace() && $path === $input;
+        if ($this->inPlace() && Paths::sameFile($input, $path) === true) {
+            $this->writeImage($input, $result->bytes);
 
-        if (file_exists($path) && ! $overwritingInput && ! $this->option('force')) {
-            throw new ApiException("{$path} already exists. Use --force to overwrite.");
+            return $input;
         }
 
-        file_put_contents($path, $result->bytes);
+        $this->refuseExistingTarget($path);
+        $this->writeImage($path, $result->bytes);
 
-        if ($this->inPlace() && $path !== $input) {
-            unlink($input);
+        // Asked again now that the result is on disk: only a definite no
+        // makes the input a leftover.
+        if ($this->inPlace() && Paths::sameFile($input, $path) === false && ! @unlink($input)) {
+            throw new ApiException("Wrote {$path}, but could not remove {$input}.");
         }
 
         return $path;
+    }
+
+    protected function refuseExistingTarget(string $path): void
+    {
+        if (file_exists($path) && ! $this->option('force')) {
+            throw new ApiException("{$path} already exists. Use --force to overwrite.");
+        }
+    }
+
+    /**
+     * Write the image bytes, or throw with the disk as it was before. The
+     * file is written through rather than swapped for a new one, so links,
+     * the owner and the permissions survive. Opening it for writing empties
+     * it first, so its content is copied aside before that: on a full disk
+     * the copy is what fails, with the image still untouched.
+     */
+    private function writeImage(string $path, string $bytes): void
+    {
+        $exists = file_exists($path);
+        $backup = is_file($path) ? $this->backUp($path) : null;
+
+        if (@file_put_contents($path, $bytes) === strlen($bytes)) {
+            if ($backup !== null) {
+                @unlink($backup);
+            }
+
+            return;
+        }
+
+        if ($backup !== null) {
+            $this->restore($path, $backup);
+        } elseif (! $exists && ($partial = realpath($path)) !== false) {
+            @unlink($partial);
+        }
+
+        throw new ApiException("Could not write {$path}.");
+    }
+
+    /**
+     * Copy the file to a private temporary one next to it, or in the
+     * system's temporary directory when its own directory is not writable.
+     */
+    private function backUp(string $path): string
+    {
+        $backup = @tempnam(dirname($path), '.glimpse-');
+
+        if ($backup !== false) {
+            if (@copy($path, $backup) && @hash_file('xxh128', $backup) === @hash_file('xxh128', $path)) {
+                return $backup;
+            }
+
+            @unlink($backup);
+        }
+
+        throw new ApiException("Could not write {$path}: backing up its current content failed.");
+    }
+
+    /**
+     * Put the content back after a failed write. The backup is only removed
+     * once the file holds that content again.
+     */
+    private function restore(string $path, string $backup): void
+    {
+        $hash = @hash_file('xxh128', $backup);
+
+        if (@hash_file('xxh128', $path) !== $hash) {
+            @copy($backup, $path);
+        }
+
+        if ($hash === false || @hash_file('xxh128', $path) !== $hash) {
+            throw new ApiException("Could not write {$path}. Its previous content is in {$backup}.");
+        }
+
+        @unlink($backup);
     }
 
     /**
@@ -110,8 +190,8 @@ abstract class GlimpseCommand extends Command
             throw new ApiException('Provide -o/--output when reading from stdin.');
         }
 
-        if ($output !== null && $output !== '-' && file_exists($output) && ! $this->option('force')) {
-            throw new ApiException("{$output} already exists. Use --force to overwrite.");
+        if ($output !== null && $output !== '-') {
+            $this->refuseExistingTarget($output);
         }
 
         return $output;
