@@ -94,17 +94,40 @@ composer test        # Pint (check), PHPStan, and the Pest suite
 make release VERSION=vX.Y.Z
 ```
 
-This runs the test suite, compiles the PHAR, commits `builds/glimpse`, pushes, and creates the GitHub release with the binary attached, the equivalent of:
+Run it on an up-to-date `main`, with a version that has no tag yet. It runs the test suite, compiles the PHAR, commits `builds/glimpse`, pushes, and creates the GitHub release with the binary attached.
+
+If a release stops midway, do not finish it by hand. First look at the version on GitHub:
+
+- A published release is complete. Do not run `make release` again. Continue with the live test below, at the commit its tag points to.
+- A draft: delete it.
+- A version tag without a release: use the next version number.
+
+Then look at your local `main`:
+
+- `builds/glimpse` is changed but not committed: restore it with `git restore --staged --worktree builds/glimpse`.
+- The build commit is not pushed: push it with `git push --no-follow-tags origin main`. If `main` moved on GitHub in the meantime, drop the local build commit and pull instead.
+
+Then run `make release` again. If a build commit is already on `main`, this adds another one, because two builds of the same source are not byte-identical.
+
+Other repositories call the workflows at the major tag, such as `v1`. A release does not move it. First try the workflows live at the release commit, which `make release` prints. Then move the tag:
 
 ```bash
-php glimpse app:build glimpse --build-version=vX.Y.Z
-git add builds/glimpse && git commit -m "Build vX.Y.Z" && git push
-gh release create vX.Y.Z builds/glimpse --title vX.Y.Z --generate-notes
+make update-major-tag VERSION=vX.Y.Z
 ```
+
+This only accepts a published, immutable, stable release whose commit is on `main` and contains the released binary. It prints the old and the new commit. To go back to an older release:
+
+```bash
+make update-major-tag VERSION=vX.Y.Z ROLLBACK=1
+```
+
+For a prerelease, use a version such as `vX.Y.Z-rc.1` (`alpha`, `beta` or `rc`). `self-update` and the major tag ignore prereleases.
+
+Repository rules protect `main` and the version tags.
 
 `self-update` discovers versions through Packagist and downloads the `glimpse` PHAR attached to the GitHub release of the matching tag, so the release must carry the binary as an asset under exactly that name. Committing the fresh build keeps `composer global require` working (composer's `bin` points at `builds/glimpse`) and lets pre-0.1.1 installs, which download `builds/glimpse` from the tag itself, still update.
 
-The `--build-version` must be the tag name verbatim, including the `v` prefix. The updater compares the embedded build version against the Packagist tag as plain strings, so a build stamped `0.1.0` never equals the tag `v0.1.0` and `self-update` would keep re-downloading the release it is already running.
+`make release` stamps the build with the version (`--build-version`). It must be the tag name verbatim, including the `v` prefix. The updater compares the embedded build version against the Packagist tag as plain strings, so a build stamped `0.1.0` never equals the tag `v0.1.0` and `self-update` would keep re-downloading the release it is already running.
 
 ## License
 
