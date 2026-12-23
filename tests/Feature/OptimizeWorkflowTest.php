@@ -192,6 +192,9 @@ final class OptimizeRun
             exit(1);
         }
         $head = $git('rev-parse', '--verify', '--quiet', $fields['ref']);
+        if ($run['ghFails'] === 'no repository') {
+            exit('{"data":{"repository":null}}');
+        }
         echo json_encode(['data' => ['repository' => ['ref' => $head === '' ? null : ['target' => ['oid' => $head]]]]]);
         if ($run['branchMovesTo'] !== '') {
             $git('update-ref', $fields['ref'], $run['branchMovesTo']);
@@ -615,7 +618,7 @@ test('the reusable workflows only run for their event', function (string $file, 
     ['skip-image.yml', "github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'"],
 ]);
 
-test('the optimization workflow queues whole runs per destination branch and drops none', function () {
+test('the optimization workflow queues whole runs per destination branch instead of replacing them', function () {
     $workflow = workflow('optimize-images.yml');
 
     expect($workflow['concurrency'])->toBeMapping([
@@ -817,12 +820,49 @@ test('the optimization workflow inputs and token are optional', function () {
 });
 
 test('the optimization workflow publishes to its own branch against the destination branch', function () {
-    expect(workflowStep(workflow('optimize-images.yml'), 'peter-evans/create-pull-request', 'publish')['with'])->toMatchArray([
+    expect(workflowStep(workflow('optimize-images.yml'), 'peter-evans/create-pull-request', 'publish')['with'])->toBeMapping([
         'token' => '${{ secrets.GITHUB_TOKEN }}',
         'base' => '${{ github.event.pull_request.base.ref }}',
         'branch' => 'automation/glimpse-${{ github.event.pull_request.base.ref }}',
+        'title' => 'Optimize images',
+        'commit-message' => 'Optimize images',
+        'body' => <<<'MD'
+            Optimize images reported by Glimpse, keeping their formats and filenames.
+
+            To keep an original image, add an inline comment on that file: `glimpse skip`.
+            Users with write access can do this. The workflow restores the original and updates this PR.
+            Future checks skip that image until its contents change.
+
+            Or run from the repository root on this PR's branch:
+            `cpx mathiasgrimm/glimpse-cli skip path/to/image.png --from=${{ steps.original.outputs.sha }}`
+            Then commit the image and `.glimpse-baseline.json` together.
+
+            <!-- glimpse-source: ${{ steps.original.outputs.sha }} -->
+
+            MD,
         'delete-branch' => true,
     ]);
+});
+
+test('the optimization workflow hands its files over in a short-lived artifact', function () {
+    $workflow = workflow('optimize-images.yml');
+
+    expect(workflowStep($workflow, 'actions/upload-artifact')['with'])->toBeMapping([
+        'name' => 'glimpse-optimized-images',
+        'path' => '${{ runner.temp }}/handover',
+        'if-no-files-found' => 'error',
+        'retention-days' => 1,
+    ])->and(workflowStep($workflow, 'actions/download-artifact', 'publish')['with'])->toBeMapping([
+        'name' => 'glimpse-optimized-images',
+        'path' => '${{ runner.temp }}/received',
+    ]);
+});
+
+test('the publish job needs a successful process job with something to publish or to close', function () {
+    $job = workflowJob(workflow('optimize-images.yml'), 'publish');
+
+    expect($job['needs'])->toBe('process')
+        ->and($job['if'])->toBe("needs.process.outputs.changed == 'true' || (needs.process.outputs.changed == 'false' && needs.process.outputs.head != '')");
 });
 
 test('the optimization workflow runs check --fix and preserves its exit status', function (int $status, string $quality, string $threshold) {
@@ -1003,7 +1043,30 @@ test('the optimization workflow stops when it cannot read the open PR', function
     expect($run->results)->toBe(['process' => 'failure', 'publish' => 'skipped'])
         ->and($run->calls('cli'))->toBe([])
         ->and($run->head('automation/glimpse-main'))->not->toBe('');
-})->with(['graphql', 'pulls', 'git/trees', 'git/blobs', 'truncated']);
+})->with(['graphql', 'no repository', 'pulls', 'git/trees', 'git/blobs', 'truncated']);
+
+test('the publish job stops when it cannot read the PR branch', function (string $call) {
+    $run = optimizeRun();
+    $run->process();
+    $run->ghFails = $call;
+    $run->publish();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'failure'])
+        ->and($run->published)->toBeNull();
+})->with(['graphql', 'no repository']);
+
+test('the optimization workflow stops before the CLI at a baseline that is a symlink', function () {
+    $run = optimizeRun();
+    $run->commit(function (string $root) {
+        rename($root.'/.glimpse-baseline.json', $root.'/other.json');
+        symlink('other.json', $root.'/.glimpse-baseline.json');
+    });
+    $run->run();
+
+    expect($run->results)->toBe(['process' => 'failure', 'publish' => 'skipped'])
+        ->and(end($run->logs))->toContain('::error::.glimpse-baseline.json is a symlink.')
+        ->and($run->calls('cli'))->toBe([]);
+});
 
 test('the optimization workflow does nothing when the open PR covers the current commit', function () {
     $run = optimizeRun();
@@ -1110,8 +1173,8 @@ test('the publish job refuses what it cannot trust', function (Closure $tamper, 
     'no commit' => [fn (OptimizeRun $run) => $run->outputs['sha'] = '', 'The original commit is not a commit ID.'],
     'text around the commit' => [fn (OptimizeRun $run) => $run->outputs['sha'] .= "\n--> text", 'The original commit is not a commit ID.'],
     'a short commit' => [fn (OptimizeRun $run) => $run->outputs['sha'] = substr($run->outputs['sha'], 0, 39), 'The original commit is not a commit ID.'],
-    'an unknown commit' => [fn (OptimizeRun $run) => $run->outputs['sha'] = str_repeat('b', 40), 'The destination branch no longer contains the original commit.'],
-    'a commit that left the branch' => [fn (OptimizeRun $run) => $run->rewriteMain(), 'The destination branch no longer contains the original commit.'],
+    'an unknown commit' => [fn (OptimizeRun $run) => $run->outputs['sha'] = str_repeat('b', 40), 'The original commit is not in the recent history of the destination branch.'],
+    'a commit that left the branch' => [fn (OptimizeRun $run) => $run->rewriteMain(), 'The original commit is not in the recent history of the destination branch.'],
     'a baseline that changed meanwhile' => [fn (OptimizeRun $run) => $run->commit(['.glimpse-baseline.json' => baselineOf([])]), 'The baseline changed on the destination branch in the meantime.'],
     'an image that changed meanwhile' => [fn (OptimizeRun $run) => $run->commit(['images/photo.png' => wasteful(wasteful(Images::png()))]), 'images/photo.png changed on the destination branch in the meantime.'],
     'a new PR branch' => [fn (OptimizeRun $run) => $run->commit(['README.md' => 'Mine'], 'automation/glimpse-main'), 'The PR branch changed in the meantime.'],
@@ -1156,6 +1219,13 @@ test('the publish job refuses what it cannot trust', function (Closure $tamper, 
         unlink($run->artifactBaseline());
         mkdir($run->artifactBaseline());
     }, 'The baseline is not a regular file.'],
+    'a baseline that is a symlink on the branch' => [function (OptimizeRun $run) {
+        // To another tracked file, which the copy would overwrite.
+        $run->outputs['sha'] = $run->commit(function (string $root) {
+            rename($root.'/.glimpse-baseline.json', $root.'/other.json');
+            symlink('other.json', $root.'/.glimpse-baseline.json');
+        });
+    }, 'The baseline is not a regular file.'],
     'an empty baseline' => [fn (OptimizeRun $run) => file_put_contents($run->artifactBaseline(), ''), 'The new baseline is not in the format of Glimpse.'],
     'a baseline of two documents' => [fn (OptimizeRun $run) => file_put_contents($run->artifactBaseline(), file_get_contents($run->artifactBaseline()).'{}'), 'The new baseline is not in the format of Glimpse.'],
     'a baseline without files' => [fn (OptimizeRun $run) => file_put_contents($run->artifactBaseline(), '{}'), 'The new baseline is not in the format of Glimpse.'],
@@ -1170,6 +1240,30 @@ test('the publish job refuses what it cannot trust', function (Closure $tamper, 
     'an entry for an untracked image' => [fn (OptimizeRun $run) => $run->editBaseline(fn (array $files): array => $files + ['images/new.png' => $files['images/photo.png']]), 'The new baseline has an entry that does not match a tracked image.'],
     'an entry for a file that is no image' => [fn (OptimizeRun $run) => $run->editBaseline(fn (array $files): array => $files + ['README.md' => ['size' => 7] + $files['images/photo.png']]), 'The new baseline has an entry that does not match a tracked image.'],
 ]);
+
+test('the publish job accepts only plain integers as sizes', function (string $size) {
+    $run = optimizeRun();
+    $run->process();
+    $baseline = str_replace('"size": '.strlen(Images::png()).',', '"size": '.$size.',', file_get_contents($run->artifactBaseline()), $count);
+    file_put_contents($run->artifactBaseline(), $baseline);
+    $run->publish();
+
+    expect($count)->toBe(2)
+        ->and($run->results['publish'])->toBe('failure')
+        ->and(end($run->logs))->toContain('::error::The new baseline is not in the format of Glimpse.')
+        ->and($run->published)->toBeNull();
+})->with(['70.0', '7e1', '7E+1', '700e-1', '070', '-70', 'true', 'nan']);
+
+test('the publish job accepts any text inside the strings of a baseline', function () {
+    $run = optimizeRun();
+    $name = 'images/7e1 "070.5": -1.0, é.png';
+    $run->commit([$name => wasteful(Images::png())]);
+    $run->images[$name] = Images::png();
+    $run->run();
+
+    expect($run->results['publish'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->published)->toHaveKey($name);
+});
 
 test('the publish job stops at a baseline that is not JSON', function (string $contents) {
     $run = optimizeRun();

@@ -132,8 +132,12 @@ jobs:
           GLIMPSE_QUALITY: ${{ inputs.quality }}
           GLIMPSE_THRESHOLD: ${{ inputs.threshold }}
         run: |
+          if [[ -L .glimpse-baseline.json ]]; then
+            echo '::error::.glimpse-baseline.json is a symlink. Replace it with a regular file.'
+            exit 1
+          fi
           # The CLI records what it optimized only in a baseline that exists.
-          if [[ ! -e .glimpse-baseline.json && ! -L .glimpse-baseline.json ]]; then
+          if [[ ! -e .glimpse-baseline.json ]]; then
             echo '{"files":{}}' > .glimpse-baseline.json
           fi
           args=(check . --fix)
@@ -214,11 +218,11 @@ jobs:
             exit 1
           fi
           if ! git merge-base --is-ancestor "$SHA" HEAD; then
-            echo '::error::The destination branch no longer contains the original commit. Run this workflow again.'
+            echo '::error::The original commit is not in the recent history of the destination branch. Re-run all jobs.'
             exit 1
           fi
           if ! git diff --quiet "$SHA" HEAD -- .glimpse-baseline.json; then
-            echo '::error::The baseline changed on the destination branch in the meantime. Run this workflow again.'
+            echo '::error::The baseline changed on the destination branch in the meantime. Re-run all jobs.'
             exit 1
           fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
@@ -268,7 +272,7 @@ jobs:
                 refuse "The new version of $name is $new_type, the original is $type."
               fi
               if ! git --literal-pathspecs diff --quiet "$SHA" HEAD -- "$path"; then
-                refuse "$name changed on the destination branch in the meantime. Run this workflow again."
+                refuse "$name changed on the destination branch in the meantime. Re-run all jobs."
               fi
               # Copy the bytes only, so that the file keeps its mode.
               cat "$file" > "$path"
@@ -298,6 +302,12 @@ jobs:
           if [[ ! -f "$received" || -L "$received" || -L .glimpse-baseline.json ]]; then
             refuse 'The baseline is not a regular file.'
           fi
+          # To jq, 70.0 and 7e1 are integers too, but not to the CLI. So look at
+          # the text: outside of strings, every number must be a plain integer.
+          rest=$(LC_ALL=C sed -E 's/"([^"\\]|\\.)*"//g' "$received")
+          if LC_ALL=C grep -Eq '[^][{}:,[:space:]0-9]|(^|[^0-9])0[0-9]' <<< "$rest"; then
+            refuse 'The new baseline is not in the format of Glimpse.'
+          fi
 
           original="$RUNNER_TEMP/original-baseline.json"
           echo '{"files":{}}' > "$original"
@@ -305,7 +315,7 @@ jobs:
             cp .glimpse-baseline.json "$original"
           fi
           problem=$(jq -nr --slurpfile old "$original" --slurpfile new "$received" --rawfile sizes "$RUNNER_TEMP/sizes" '
-            def valid: type == "object" and (.size | type == "number" and . == floor) and (.xxh128 | type == "string") and (.via | type == "string");
+            def valid: type == "object" and (.size | type == "number") and (.xxh128 | type == "string") and (.via | type == "string");
             ($old[0].files // {} | if . == [] then {} else . end) as $before
             | $new[0].files as $after
             | ($sizes | split("\u0000")[:-1] | map({key: .[index(" ") + 1:], value: (.[:index(" ")] | tonumber)}) | from_entries) as $size
@@ -331,7 +341,7 @@ jobs:
             -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" -f ref="refs/heads/automation/glimpse-$BASE" |
             jq -er '.data.repository // error("no repository") | .ref.target.oid // ""')
           if [[ "$head" != "$EXPECTED" ]]; then
-            echo '::error::The PR branch changed in the meantime. Run this workflow again to keep that change.'
+            echo '::error::The PR branch changed in the meantime. Re-run all jobs to keep that change.'
             exit 1
           fi
 
