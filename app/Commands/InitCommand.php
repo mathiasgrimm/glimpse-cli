@@ -150,13 +150,13 @@ class InitCommand extends Command
         jobs:
           optimize-images:
             if: github.event_name == 'push'
-            uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0
+            uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0
             secrets:
               GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }} # Optional
 
           skip-image:
             if: github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, 'glimpse ')
-            uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0
+            uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0
         YAML;
 
     /** The entry for a file that already has a list of updates. */
