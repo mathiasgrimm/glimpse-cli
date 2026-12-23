@@ -195,7 +195,7 @@ jobs:
             size=$(git cat-file -s "$BLOB")
             # Accepts and writes the same as the CLI. An empty file has no entries.
             if ! iconv -f UTF-8 -t UTF-8 "$old" > /dev/null || ! jq -s -a --indent 4 --argjson size "$size" '
-              def valid: type == "object" and (.size | type == "number" and (tojson | test("^(0|[1-9][0-9]*)$"))) and (.xxh128 | type == "string") and (.via | type == "string");
+              def valid: type == "object" and (.size | type == "number" and (tojson | test("^(0|-?[1-9][0-9]{0,17})$"))) and (.xxh128 | type == "string") and (.via | type == "string");
               (if length == 0 then {} elif length == 1 then .[0].files else null end | if . == [] then {} else . end) as $files
               | if ($files | type) != "object" or any($files | to_entries[]; (.key | test("^(0|-?[1-9][0-9]*)$")) or (.value | valid | not)) then error("not in the format of Glimpse") else . end
               | $files + {(env.IMAGE): {size: $size, xxh128: env.XXH128, via: "skip"}}
@@ -259,7 +259,7 @@ jobs:
             marker) body='Not skipped: the description of this pull request does not name the commit with the original images. Restore its `glimpse-source` line, or use `glimpse skip` on your machine.' ;;
             original) body='Not skipped: the original commit has no supported image at this path. Use `glimpse skip` on your machine with a commit that has it.' ;;
             history) body='Not skipped: the original commit of this pull request is not in the history of both branches. Update the pull request, then comment again.' ;;
-            changed) body='Not skipped: the image changed after this comment, or its original did. Look at the current version and start a new comment on it.' ;;
+            changed) body='Not skipped: the image changed after this comment, or its original did. Look at the current version and start a new comment on it, or use `glimpse skip` on your machine.' ;;
             file) body='Not skipped: the pull request branch has no regular file at this path, or a directory of the path is a symlink. Fix that on the branch, then comment again.' ;;
             baseline) body='Not skipped: `.glimpse-baseline.json` on the pull request branch is a symlink or not in the format of Glimpse. Fix the file, then comment again.' ;;
             push) body='Not skipped: the pull request branch did not accept the commit, because it kept changing or because a rule protects it. Check the rules of the branch, then comment again.' ;;

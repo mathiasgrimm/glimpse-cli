@@ -128,6 +128,14 @@ function startsWith(?string $text, string $start): bool
 }
 
 /**
+ * The function of GitHub expressions with this name, for text. It ignores case.
+ */
+function contains(?string $text, string $part): bool
+{
+    return str_contains(strtolower((string) $text), strtolower($part));
+}
+
+/**
  * What GitHub knows about an event for the given destination branch: a push to
  * it, or the merge of a pull request into it. A property that the event does
  * not have is null.
@@ -716,11 +724,12 @@ final class OptimizeRun
 
     /**
      * Evaluate a condition. After its names have a value, an expression of
-     * GitHub is also one of PHP.
+     * GitHub is also one of PHP. All text is in lower case then, because
+     * GitHub ignores case when it compares.
      *
      * @param  array<string, mixed>  $context
      */
-    private function holds(string $condition, array $context, bool $success): bool
+    public function holds(string $condition, array $context, bool $success): bool
     {
         $context += ['always()' => true, 'success()' => $success, 'failure()' => ! $success, 'cancelled()' => false];
         // Without a status function, GitHub adds success().
@@ -729,11 +738,12 @@ final class OptimizeRun
         }
         $code = preg_replace_callback("/'[^']*'|\w+\(\)|[a-z_]+(\.\w+)+/", function (array $match) use ($context): string {
             if ($match[0][0] === "'") {
-                return $match[0];
+                return strtolower($match[0]);
             }
             expect(array_keys($context))->toContain($match[0]);
+            $value = $context[$match[0]];
 
-            return var_export($context[$match[0]], true);
+            return var_export(is_string($value) ? strtolower($value) : $value, true);
         }, $condition);
 
         return (bool) eval("return {$code};");
@@ -885,6 +895,25 @@ test('the optimization workflow queues whole runs per destination branch instead
     foreach ($workflow['jobs'] as $job) {
         expect($job)->not->toHaveKey('concurrency');
     }
+});
+
+test('the conditions in these tests ignore case like those of GitHub', function (string $condition, bool $holds) {
+    $run = new OptimizeRun($this->configHome);
+
+    expect($run->holds($condition, ['github.ref_name' => 'Main'], true))->toBe($holds);
+})->with([
+    ["github.ref_name == 'mAIN'", true],
+    ["github.ref_name != 'mAIN'", false],
+    ["github.ref_name == 'mai'", false],
+    ["startsWith(github.ref_name, 'mA')", true],
+    ["startsWith(github.ref_name, 'ain')", false],
+    ["contains(github.ref_name, 'AI')", true],
+    ["contains(github.ref_name, 'x')", false],
+]);
+
+test('each job of the skip workflow has a time limit', function () {
+    expect(array_map(fn (array $job): int => $job['timeout-minutes'], workflow('skip-image.yml')['jobs']))
+        ->toBe(['check' => 10, 'skip' => 10, 'reply' => 5]);
 });
 
 test('only the write job of the skip workflow waits in the queue of the destination branch', function () {
@@ -1770,7 +1799,7 @@ const SKIPPED = 'Restored the original image and recorded `via: "skip"` in the b
 /** What it answers when a job stops without a known reason. */
 const UNFINISHED = 'This did not finish. Comment again, and look at the log of the workflow run if it keeps failing.';
 
-const CHANGED = 'Not skipped: the image changed after this comment, or its original did.';
+const CHANGED = 'Not skipped: the image changed after this comment, or its original did. Look at the current version and start a new comment on it, or use `glimpse skip` on your machine.';
 
 /**
  * The entries of the baseline on the PR branch: what wrote each one, by path.
@@ -1842,6 +1871,35 @@ test('the skip workflow fetches no image that it does not need', function () {
         $objects = (new Process(['git', 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)'], $run->directory($job.'/workspace')))->mustRun()->getOutput();
         expect($objects)->not->toContain($large);
     }
+});
+
+test('the skip workflow commits to the branch of the PR and looks at its own destination branch', function () {
+    $run = skipRun();
+    // The usual branches exist too, but have nothing to do with this PR.
+    $usual = $run->head(PR_BRANCH);
+    $main = $run->head('main');
+    $source = $run->commit(['README.md' => 'Trunk'], 'trunk');
+    $run->move('add-glimpse', $source);
+    $head = $run->commit(['images/a.png' => Images::png()], 'add-glimpse');
+    $run->pulls = [];
+    $run->openPull($source, ['head' => ['ref' => 'add-glimpse'], 'base' => ['ref' => 'trunk']]);
+    $run->skip('images/a.png', [
+        'github.event.comment.original_commit_id' => $head,
+        'github.event.pull_request.base.ref' => 'trunk',
+    ]);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->describe('add-glimpse', '%P'))->toBe($head)
+        ->and($run->changes('add-glimpse'))->toBe(['.glimpse-baseline.json', 'images/a.png'])
+        ->and($run->file('add-glimpse', 'images/a.png')['contents'])->toBe(wasteful(Images::png()))
+        ->and([$run->head(PR_BRANCH), $run->head('main'), $run->head('trunk')])->toBe([$usual, $main, $source]);
+});
+
+test('the skip workflow accepts the command in capitals', function () {
+    $run = skipRun();
+    $run->skip('images/a.png', ['github.event.comment.body' => 'GLIMPSE SKIP']);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success']);
 });
 
 test('the skip workflow ignores every other comment', function (array $event) {
@@ -2006,6 +2064,7 @@ dataset('malformed baselines', [
     'size in text' => ['{"files":{"a.png":{"size":"1","xxh128":"a","via":"skip"}}}'],
     'size 1.5' => ['{"files":{"a.png":{"size":1.5,"xxh128":"a","via":"skip"}}}'],
     'size 1.0' => ['{"files":{"a.png":{"size":1.0,"xxh128":"a","via":"skip"}}}'],
+    'a size too large for an integer' => ['{"files":{"a.png":{"size":10000000000000000000,"xxh128":"a","via":"skip"}}}'],
     'no hash' => ['{"files":{"a.png":{"size":1,"via":"skip"}}}'],
     'no origin' => ['{"files":{"a.png":{"size":1,"xxh128":"a"}}}'],
     'invalid UTF-8' => ["{\"files\":{\"\xFF.png\":{\"size\":1,\"xxh128\":\"a\",\"via\":\"skip\"}}}"],
@@ -2042,6 +2101,8 @@ test('the skip job writes the same baseline and the same image as the CLI', func
     'an empty list' => ['{"files":[]}'],
     'an old _readme' => ['{"_readme":["Old text"],"files":{"images/a.png":{"size":1,"xxh128":"a","via":"optimize"}}}'],
     'extra keys' => ['{"a":1,"files":{"z.png":{"via":"skip","b":[],"xxh128":"a","size":0}}}'],
+    'a negative size' => ['{"files":{"z.png":{"size":-5,"xxh128":"a","via":"skip"}}}'],
+    'the largest and the smallest size' => ['{"files":{"y.png":{"size":-999999999999999999,"xxh128":"a","via":"skip"},"z.png":{"size":999999999999999999,"xxh128":"a","via":"skip"}}}'],
     // jq and PHP must agree on the order and on how to write each character.
     'odd names' => [json_encode(['files' => array_fill_keys(
         ['z.png', 'Z.png', 'images/a-b.png', 'images/a/b.png', 'images/a.jpg', 'é.png', 'ﬀ.png', '😀.png', "\u{E000}.png", '10.png', '9.png', 'a"b.png', 'a\\b.png', "a\nb\t\x01.png", '</a>&\'.png', '-a.png'],
@@ -2150,6 +2211,34 @@ test('a skip that is already there succeeds without a commit', function () {
         ->and($run->head(PR_BRANCH))->toBe($head)
         ->and($run->replies)->toBe([['501', SKIPPED], ['501', SKIPPED]]);
 });
+
+test('a skip restores an image that was optimized again after its skip', function () {
+    $run = skipRun();
+    $run->skip('images/a.png');
+    $baseline = $run->file(PR_BRANCH, '.glimpse-baseline.json');
+    $run->commit(['images/a.png' => Images::png()], PR_BRANCH);
+    $run->skip('images/a.png');
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results['skip'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->changes($commit))->toBe(['images/a.png'])
+        ->and($run->file($commit, 'images/a.png')['contents'])->toBe(wasteful(Images::png()))
+        ->and($run->file($commit, '.glimpse-baseline.json'))->toBe($baseline);
+});
+
+test('the attributes of the repository do not change what the skip job writes', function (string $attributes) {
+    $run = skipRun();
+    $run->commit(function (string $root) use ($attributes) {
+        // Not for the commit of this test itself.
+        file_put_contents($root.'/.git/info/attributes', "* !text !eol !working-tree-encoding\n");
+        file_put_contents($root.'/.gitattributes', "*.json {$attributes}\n*.png {$attributes}\n");
+    }, PR_BRANCH);
+    $run->skip('images/a.png');
+
+    expect($run->results['skip'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->file(PR_BRANCH, 'images/a.png')['contents'])->toBe(wasteful(Images::png()))
+        ->and(skipEntries($run))->toBe(['images/a.png' => 'skip', 'images/b.png' => 'optimize']);
+})->with(['text eol=crlf', 'working-tree-encoding=UTF-16LE']);
 
 test('a skip of an unchanged original only adds the entry', function () {
     $run = skipRun();
