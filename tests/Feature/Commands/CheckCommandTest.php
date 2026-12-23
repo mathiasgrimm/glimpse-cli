@@ -695,15 +695,22 @@ describe('--skips-from', function () {
         'no entries' => [fn () => []],
     ]);
 
-    test('an empty file carries nothing', function () {
+    test('does not need the baseline lock when there is nothing to carry', function () {
         fakeAnalyze(bestPercent: 3.2);
-        createImage();
+        createImage('photo.png');
+        writeBaseline();
         $from = writeSkips([]);
-        file_put_contents($from, '');
+        $before = workspaceFiles();
+        $lock = fopen(baselinePath(), 'r+');
+        flock($lock, LOCK_EX);
 
-        expect(checkWithSkips($from, ['--json' => true]))->toBe(0)
-            ->and(checkReport()['kept_skips'])->toBe(0)
-            ->and(file_exists(baselinePath()))->toBeFalse();
+        try {
+            expect(checkWithSkips($from, ['--json' => true]))->toBe(0)
+                ->and(checkReport()['kept_skips'])->toBe(0)
+                ->and(workspaceFiles())->toBe($before);
+        } finally {
+            fclose($lock);
+        }
     });
 
     test('leaves the baseline alone when it already covers the skipped image', function () {
@@ -852,6 +859,27 @@ describe('--skips-from', function () {
             ->and(baselineFiles())->toBe($theirs + ['other.jpeg' => baselineEntry($other, 'optimize')]);
     });
 
+    test('still records the other skips when another process recorded one while checking', function () {
+        $a = createImage('a.png');
+        $b = createImage('b.png');
+        createImage('fine.png');
+        $from = writeSkips(['a.png' => baselineEntry($a, 'skip'), 'b.png' => baselineEntry($b, 'skip')]);
+
+        Http::fake(function () use ($a) {
+            writeBaseline(['a.png' => baselineEntry($a, 'analyze')]);
+
+            return Http::response(fakeAnalyzeResponse());
+        });
+
+        expect(checkWithSkips($from, ['--threshold' => '90', '--json' => true]))->toBe(0);
+        $report = checkReport();
+
+        expect($report['kept_skips'])->toBe(1)
+            ->and($report['baseline_skipped'])->toBe(2)
+            ->and(baselineFiles())->toBe(['a.png' => baselineEntry($a, 'analyze'), 'b.png' => baselineEntry($b, 'skip')]);
+        Http::assertSentCount(1);
+    });
+
     test('optimizes nothing when the skips cannot be saved', function (bool $hasBaseline, string $message) {
         fakeAnalyze();
         fakeTransform('optimize');
@@ -904,6 +932,49 @@ describe('--skips-from', function () {
             ->and(workspaceFiles())->toBe($before);
     });
 
+    test('refuses a symlinked baseline in the working directory when scanning a subdirectory', function () {
+        Http::fake();
+        $path = createImage('assets/photo.png');
+        createImage('assets/other.png');
+        writeBaseline([], test()->configHome.'/shared');
+        symlink(baselinePath(test()->configHome.'/shared'), baselinePath());
+        $from = writeSkips(['assets/photo.png' => baselineEntry($path, 'skip')]);
+
+        expect(checkWithSkips($from, ['input' => 'assets']))->toBe(1)
+            ->and(trim(Artisan::output()))->toBe('The baseline must not be a symlink. Nothing changed.')
+            ->and(is_link(baselinePath()))->toBeTrue()
+            ->and(baselineFiles())->toBe([]);
+        Http::assertNothingSent();
+    });
+
+    test('refuses a baseline that became a symlink while checking', function () {
+        $kept = createImage('kept.jpeg', Images::jpg().'keep me');
+        $other = createImage('other.jpeg', Images::jpg().'padding');
+        writeBaseline([], test()->configHome.'/shared');
+        $target = baselinePath(test()->configHome.'/shared');
+        $before = file_get_contents($target);
+        $from = writeSkips(['kept.jpeg' => baselineEntry($kept, 'skip')]);
+
+        Http::fake(function (Request $request) use ($target) {
+            if (str_ends_with($request->url(), '/analyze')) {
+                symlink($target, baselinePath());
+
+                return Http::response(fakeAnalyzeResponse());
+            }
+
+            return Http::response(fakeTransformResponse());
+        });
+
+        expect(checkWithSkips($from))->toBe(1)
+            ->and(Artisan::output())->toContain('The baseline must not be a symlink. Nothing changed.')->not->toContain('Kept')
+            ->and(is_link(baselinePath()))->toBeTrue()
+            ->and(readlink(baselinePath()))->toBe($target)
+            ->and(file_get_contents($target))->toBe($before)
+            ->and(file_get_contents($kept))->toBe(Images::jpg().'keep me')
+            ->and(file_get_contents($other))->toBe(Images::jpg().'padding');
+        Http::assertSentCount(1);
+    });
+
     test('refuses a file it cannot use before any request', function (Closure $arrange, string $message) {
         Http::fake();
         createImage('photo.png');
@@ -923,6 +994,8 @@ describe('--skips-from', function () {
             chmod($from, 0000);
         }, 'Could not read %s.'],
         'a directory' => [fn (string $from) => mkdir($from), 'Could not read %s.'],
+        'empty' => [fn (string $from) => file_put_contents($from, ''), '%s is empty: expected a JSON object with a "files" object.'],
+        'only whitespace' => [fn (string $from) => file_put_contents($from, " \n\n"), '%s is empty: expected a JSON object with a "files" object.'],
         'malformed' => [fn (string $from) => file_put_contents($from, '{nope'), 'Malformed %s: expected a JSON object with a "files" object.'],
         'malformed entry' => [
             fn (string $from) => file_put_contents($from, '{"files": {"photo.png": {"size": 70, "via": "skip"}}}'),

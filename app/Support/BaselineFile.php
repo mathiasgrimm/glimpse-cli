@@ -66,7 +66,9 @@ final class BaselineFile
         }
 
         if (! $forUpdate) {
-            return self::read($path);
+            $content = self::contents($path);
+
+            return new self($content === '' ? [] : self::parse($content, $path));
         }
 
         $handle = @fopen($path, 'r+');
@@ -108,10 +110,22 @@ final class BaselineFile
     /**
      * Read the baseline at an explicit path, wherever it lives and
      * whatever it is called. The caller named the file, so unlike load() a
-     * missing one fails as loudly as an unreadable or malformed one. An
-     * empty file is still an empty baseline.
+     * missing or empty one fails as loudly as an unreadable or malformed
+     * one: glimpse never writes an empty baseline, but a failed redirect
+     * into the file leaves one.
      */
     public static function read(string $path): self
+    {
+        $content = self::contents($path);
+
+        if ($content === '') {
+            throw new ApiException("{$path} is empty: expected a JSON object with a \"files\" object.");
+        }
+
+        return new self(self::parse($content, $path));
+    }
+
+    private static function contents(string $path): string
     {
         $content = is_file($path) ? @file_get_contents($path) : false;
 
@@ -119,9 +133,7 @@ final class BaselineFile
             throw new ApiException("Could not read {$path}.");
         }
 
-        $content = trim($content);
-
-        return new self($content === '' ? [] : self::parse($content, $path));
+        return trim($content);
     }
 
     /**

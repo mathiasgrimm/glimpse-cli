@@ -329,21 +329,28 @@ test('load fails loudly on a malformed baseline', function (string $content) {
     'entry with non-integer size' => '{"files": {"a.png": {"size": "70", "xxh128": "abc", "via": "analyze"}}}',
 ]);
 
-test('read loads a baseline under any name and treats an empty one as empty', function () {
+test('a baseline of only whitespace is an empty baseline', function (bool $forUpdate) {
+    mkdir(workspace(), 0755, true);
+    file_put_contents(baselinePath(), " \n\t\n");
+
+    expect(BaselineFile::load(workspace(), $forUpdate)->count())->toBe(0);
+})->with([false, true]);
+
+test('read loads a baseline under any name', function () {
     $path = createImage('photo.png');
     writeBaseline(['photo.png' => baselineEntry($path)]);
     rename(baselinePath(), workspace().'/copy.json');
-    file_put_contents(workspace().'/empty.json', '');
 
-    expect(BaselineFile::read(workspace().'/copy.json')->skips('photo.png', $path))->toBeTrue()
-        ->and(BaselineFile::read(workspace().'/empty.json')->count())->toBe(0);
+    expect(BaselineFile::read(workspace().'/copy.json')->skips('photo.png', $path))->toBeTrue();
 });
 
-test('read fails loudly on a missing file, a directory, and a malformed file', function () {
+test('read fails loudly on a missing, empty, or malformed file and on a directory', function () {
     writeMalformedBaseline();
+    file_put_contents(workspace().'/empty.json', '');
 
     expect(fn () => BaselineFile::read(workspace().'/missing.json'))->toThrow(ApiException::class, 'Could not read')
         ->and(fn () => BaselineFile::read(workspace()))->toThrow(ApiException::class, 'Could not read')
+        ->and(fn () => BaselineFile::read(workspace().'/empty.json'))->toThrow(ApiException::class, 'is empty')
         ->and(fn () => BaselineFile::read(baselinePath()))->toThrow(ApiException::class, 'Malformed');
 });
 

@@ -57,7 +57,7 @@ class CheckCommand extends GlimpseCommand
             }
 
             if ($files === []) {
-                $kept = $this->saveSkips($skips, $carried);
+                $kept = $this->saveSkips($skips, $carried, $skipsFrom);
 
                 $this->option('json')
                     ? $this->emitJson([], [], 0, $threshold, $skipped, keptSkips: $kept)
@@ -99,7 +99,7 @@ class CheckCommand extends GlimpseCommand
             )));
 
             if ($this->option('fix') && $failed === []) {
-                $kept = $this->saveSkips($skips, $carried);
+                $kept = $this->saveSkips($skips, $carried, $skipsFrom);
 
                 return $this->fix($dir, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
             }
@@ -210,11 +210,23 @@ class CheckCommand extends GlimpseCommand
 
         $carried = $baseline->carrySkips($skips, $found);
 
-        if ($carried !== [] && is_link($root.'/'.BaselineFile::FILENAME)) {
-            throw new ApiException('The baseline must not be a symlink. Nothing changed.');
+        // saveSkips() checks again; refusing here already saves the requests.
+        if ($carried !== []) {
+            $this->refuseSymlinkedBaseline($root);
         }
 
         return $carried;
+    }
+
+    /**
+     * Saving swaps a new file into place, which would replace the link and
+     * leave its target behind.
+     */
+    private function refuseSymlinkedBaseline(string $root): void
+    {
+        if (is_link($root.'/'.BaselineFile::FILENAME)) {
+            throw new ApiException('The baseline must not be a symlink. Nothing changed.');
+        }
     }
 
     /**
@@ -226,7 +238,7 @@ class CheckCommand extends GlimpseCommand
      *
      * @param  array<string, string>  $carried
      */
-    private function saveSkips(?BaselineFile $skips, array $carried): int
+    private function saveSkips(?BaselineFile $skips, array $carried, ?string $from): int
     {
         if ($skips === null || $carried === []) {
             return 0;
@@ -242,10 +254,11 @@ class CheckCommand extends GlimpseCommand
             return 0;
         }
 
+        $this->refuseSymlinkedBaseline($root);
         $baseline->save($root);
 
         if (! $this->option('json')) {
-            $this->line(sprintf('Kept %d %s from %s.', $kept, Str::plural('skip', $kept), (string) $this->skipsFrom()));
+            $this->line(sprintf('Kept %d %s from %s.', $kept, Str::plural('skip', $kept), $from));
         }
 
         return $kept;
