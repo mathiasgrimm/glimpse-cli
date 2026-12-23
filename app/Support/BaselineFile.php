@@ -66,13 +66,7 @@ final class BaselineFile
         }
 
         if (! $forUpdate) {
-            $content = @file_get_contents($path);
-
-            if ($content === false) {
-                throw new ApiException("Could not read {$path}.");
-            }
-
-            $content = trim($content);
+            $content = self::contents($path);
 
             return new self($content === '' ? [] : self::parse($content, $path));
         }
@@ -111,6 +105,35 @@ final class BaselineFile
         }
 
         return new self($files, $handle);
+    }
+
+    /**
+     * Read the baseline at an explicit path, wherever it lives and
+     * whatever it is called. The caller named the file, so unlike load() a
+     * missing or empty one fails as loudly as an unreadable or malformed
+     * one: glimpse never writes an empty baseline, but a failed redirect
+     * into the file leaves one.
+     */
+    public static function read(string $path): self
+    {
+        $content = self::contents($path);
+
+        if ($content === '') {
+            throw new ApiException("{$path} is empty: expected a JSON object with a \"files\" object.");
+        }
+
+        return new self(self::parse($content, $path));
+    }
+
+    private static function contents(string $path): string
+    {
+        $content = is_file($path) ? @file_get_contents($path) : false;
+
+        if ($content === false) {
+            throw new ApiException("Could not read {$path}.");
+        }
+
+        return trim($content);
     }
 
     /**
@@ -157,6 +180,34 @@ final class BaselineFile
         }
 
         return @hash_file('xxh128', $absolute) === $entry['xxh128'];
+    }
+
+    /**
+     * Take over the skip entries of another baseline for the given files,
+     * keyed by relative path. Only an entry recorded via skip that still
+     * matches the file on disk is taken, and only when this baseline does
+     * not cover the file already: a covering entry stays as it is, a stale
+     * one is replaced. Returns the files whose entry was taken.
+     *
+     * @param  array<string, string>  $files  Path on disk by relative path.
+     * @return array<string, string>
+     */
+    public function carrySkips(self $source, array $files): array
+    {
+        $carried = [];
+
+        foreach ($files as $relative => $path) {
+            $entry = $source->files[$relative] ?? null;
+
+            if ($entry === null || $entry['via'] !== 'skip' || ! $source->skips($relative, $path) || $this->skips($relative, $path)) {
+                continue;
+            }
+
+            $this->files[$relative] = $entry;
+            $carried[$relative] = $path;
+        }
+
+        return $carried;
     }
 
     /**
