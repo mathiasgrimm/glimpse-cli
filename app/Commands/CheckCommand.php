@@ -8,6 +8,7 @@ use MathiasGrimm\GlimpseCli\Support\BaselineFile;
 use MathiasGrimm\GlimpseCli\Support\ImageFinder;
 use MathiasGrimm\GlimpseCli\Support\Paths;
 use MathiasGrimm\GlimpseCli\Support\ProtectedFileException;
+use MathiasGrimm\GlimpseCli\Support\ScoreReport;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\Client;
 use MathiasGrimm\GlimpsePhp\SampleProbe;
@@ -23,13 +24,14 @@ class CheckCommand extends GlimpseCommand
         {--fix : Optimize flagged images in place after checking succeeds}
         {--quality= : Re-encode quality for --fix (omit to use the optimize default)}
         {--skips-from= : With --fix, keep the images skipped in this other baseline file and record them in .glimpse-baseline.json}
+        {--report= : With --fix, write the quality scores of the optimized images to this new JSON file}
         {--json : Print the results as JSON}';
 
     protected $description = 'Fail when images would benefit from optimization; built for CI';
 
-    public function handle(Client $client, SampleProbe $probe): int
+    public function handle(Client $client, SampleProbe $probe, ScoreReport $scores): int
     {
-        return $this->runGuarded(function () use ($client, $probe) {
+        return $this->runGuarded(function () use ($client, $probe, $scores) {
             $threshold = $this->threshold();
             $quality = $this->intOption('quality');
 
@@ -37,7 +39,8 @@ class CheckCommand extends GlimpseCommand
                 throw new ApiException('--quality requires --fix.');
             }
 
-            $skipsFrom = $this->skipsFrom();
+            $skipsFrom = $this->fixOption('skips-from');
+            $report = $this->fixOption('report');
             $input = $this->inputArgument();
 
             [$dir, $files] = $this->collect($input);
@@ -46,6 +49,10 @@ class CheckCommand extends GlimpseCommand
             // the old content to put back when the write fails.
             if ($this->option('fix') && Paths::isDescriptor($input)) {
                 throw new ProtectedFileException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.", $input);
+            }
+
+            if ($report !== null) {
+                $scores->create($report);
             }
 
             $skipped = 0;
@@ -110,7 +117,13 @@ class CheckCommand extends GlimpseCommand
             if ($this->option('fix') && $failed === []) {
                 $kept = $this->saveSkips($skips, $carried, $skipsFrom);
 
-                return $this->fix($paths, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
+                $status = $this->fix($paths, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
+
+                if ($report !== null) {
+                    $scores->write($report, array_flip(array_map(Paths::normalize(...), $paths)));
+                }
+
+                return $status;
             }
 
             $this->option('json')
@@ -169,24 +182,25 @@ class CheckCommand extends GlimpseCommand
     }
 
     /**
-     * The --skips-from path, or null when the option was not given. An
-     * option given without a value is refused instead of ignored: running
-     * on would optimize images somebody decided to keep.
+     * The path in an option that belongs to --fix, or null when it was not
+     * given. An option given without a value is refused instead of ignored:
+     * without --skips-from, running on would optimize images somebody
+     * decided to keep.
      */
-    private function skipsFrom(): ?string
+    private function fixOption(string $name): ?string
     {
-        $path = $this->option('skips-from');
+        $path = $this->option($name);
 
-        if ($path === null && ! $this->input->hasParameterOption('--skips-from', true)) {
+        if ($path === null && ! $this->input->hasParameterOption("--{$name}", true)) {
             return null;
         }
 
         if (! $this->option('fix')) {
-            throw new ApiException('--skips-from requires --fix.');
+            throw new ApiException("--{$name} requires --fix.");
         }
 
         if (! is_string($path) || $path === '') {
-            throw new ApiException('--skips-from requires a file.');
+            throw new ApiException("--{$name} requires a file.");
         }
 
         return $path;

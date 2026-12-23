@@ -3,6 +3,7 @@
 namespace MathiasGrimm\GlimpseCli\Commands;
 
 use MathiasGrimm\GlimpseCli\Commands\Concerns\UpdatesBaseline;
+use MathiasGrimm\GlimpseCli\Support\ScoreReport;
 use MathiasGrimm\GlimpsePhp\Client;
 
 class OptimizeCommand extends GlimpseCommand
@@ -19,9 +20,9 @@ class OptimizeCommand extends GlimpseCommand
 
     protected $description = 'Optimize an image, keeping its format';
 
-    public function handle(Client $client): int
+    public function handle(Client $client, ScoreReport $scores): int
     {
-        return $this->runGuarded(function () use ($client) {
+        return $this->runGuarded(function () use ($client, $scores) {
             $input = $this->inputArgument();
             $output = $this->resolveOutput($input);
             $quality = $this->intOption('quality');
@@ -30,6 +31,7 @@ class OptimizeCommand extends GlimpseCommand
             $result = $this->imageWithRetry(fn () => $client->optimize($bytes, $quality));
 
             $path = $this->writeResult($input, $output, 'optimized', $result);
+            $scores->add($path, $bytes, $result);
             $this->recordInBaseline($input, $path);
             $this->emit($result, $path);
 

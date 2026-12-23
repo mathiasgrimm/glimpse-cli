@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "a0ae037a76977346dfa8ded895d6a59f",
+    "content-hash": "2dedc734f44044a3d6dcbad2a45495ea",
     "packages": [],
     "packages-dev": [
         {
@@ -2975,16 +2975,16 @@
         },
         {
             "name": "mathiasgrimm/glimpse-php",
-            "version": "v3.2.0",
+            "version": "v3.4.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/mathiasgrimm/glimpse-php.git",
-                "reference": "e1fb4b5eb081c489f23c8286dbc8be18b94ac07c"
+                "reference": "330ad9795c2df440fa9af9b4b7a552919bba2eb6"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/mathiasgrimm/glimpse-php/zipball/e1fb4b5eb081c489f23c8286dbc8be18b94ac07c",
-                "reference": "e1fb4b5eb081c489f23c8286dbc8be18b94ac07c",
+                "url": "https://api.github.com/repos/mathiasgrimm/glimpse-php/zipball/330ad9795c2df440fa9af9b4b7a552919bba2eb6",
+                "reference": "330ad9795c2df440fa9af9b4b7a552919bba2eb6",
                 "shasum": ""
             },
             "require": {
@@ -3039,7 +3039,7 @@
                 "issues": "https://github.com/mathiasgrimm/glimpse-php/issues",
                 "source": "https://github.com/mathiasgrimm/glimpse-php"
             },
-            "time": "2026-09-12T18:07:50+00:00"
+            "time": "2026-12-23T12:46:32+00:00"
         },
         {
             "name": "mockery/mockery",

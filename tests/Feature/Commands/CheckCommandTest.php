@@ -455,6 +455,64 @@ describe('--fix', function () {
             ->and(file_exists(baselinePath()))->toBeFalse();
     });
 
+    test('writes the scores of the optimized images to a report', function () {
+        fakeAnalyze();
+        fakeTransform('optimize', overrides: ['psnr' => 43.75, 'ssimulacra2' => 91.2]);
+        mkdir('sub');
+        createImage('sub/photo.jpeg', Images::jpg().'padding');
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--report' => 'scores.json', '--json' => true]))->toBe(0)
+            ->and(json_decode(Artisan::output(), true))->not->toHaveKeys(['report', 'scores'])
+            ->and(json_decode((string) file_get_contents('scores.json'), true))->toBe([
+                'version' => 1,
+                'images' => [[
+                    'file' => 'sub/photo.jpeg',
+                    'before' => hash('sha256', Images::jpg().'padding'),
+                    'after' => hash('sha256', Images::jpg()),
+                    'ssimulacra2' => 91.2,
+                    'psnr' => 43.75,
+                ]],
+            ]);
+    });
+
+    test('reports an image that the API did not score', function () {
+        fakeAnalyze();
+        fakeTransform('optimize');
+        createImage('photo.jpeg', Images::jpg().'padding');
+
+        expect(Artisan::call('check', ['input' => 'photo.jpeg', '--fix' => true, '--report' => 'scores.json']))->toBe(0)
+            ->and(json_decode((string) file_get_contents('scores.json'), true)['images'][0])
+            ->toMatchArray(['file' => 'photo.jpeg', 'ssimulacra2' => null, 'psnr' => null]);
+    });
+
+    test('writes an empty report when nothing was optimized', function (bool $withImage) {
+        fakeAnalyze(1.0);
+
+        if ($withImage) {
+            createImage('photo.jpeg');
+        }
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--report' => 'scores.json']))->toBe(0)
+            ->and(json_decode((string) file_get_contents('scores.json'), true))->toBe(['version' => 1, 'images' => []]);
+    })->with([true, false]);
+
+    test('refuses a report that it cannot create, before any request', function (array $options, string $message) {
+        Http::fake();
+        $path = createImage('photo.jpeg', Images::jpg().'padding');
+        file_put_contents('taken.json', 'mine');
+
+        expect(Artisan::call('check', ['input' => '.'] + $options))->toBe(1)
+            ->and(Artisan::output())->toContain($message)
+            ->and(file_get_contents('taken.json'))->toBe('mine')
+            ->and(file_get_contents($path))->toBe(Images::jpg().'padding');
+        Http::assertNothingSent();
+    })->with([
+        'without --fix' => [['--report' => 'scores.json'], '--report requires --fix.'],
+        'without a file' => [['--report' => '', '--fix' => true], '--report requires a file.'],
+        'an existing file' => [['--report' => 'taken.json', '--fix' => true], 'The report taken.json already exists.'],
+        'a missing directory' => [['--report' => 'no/scores.json', '--fix' => true], 'Could not write the report no/scores.json.'],
+    ]);
+
     test('preserves filenames and updates the baseline so the next scan skips fixed images', function (string $filename) {
         fakeAnalyze();
         fakeTransform('optimize');

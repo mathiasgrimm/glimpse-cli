@@ -6,6 +6,7 @@ use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Support\ServiceProvider;
 use MathiasGrimm\GlimpseCli\Glimpse\Config;
+use MathiasGrimm\GlimpseCli\Support\ScoreReport;
 use MathiasGrimm\GlimpsePhp\Client;
 
 class AppServiceProvider extends ServiceProvider
@@ -24,6 +25,9 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(Config::class);
+
+        // The check command reads what the optimize command measured.
+        $this->app->singleton(ScoreReport::class);
 
         // The Http facade resolves Factory::class, so binding it as a
         // singleton lets Http::fake() intercept the SDK client's requests.
