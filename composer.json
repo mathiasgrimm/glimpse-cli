@@ -48,6 +48,7 @@
         "lint:check": "pint --parallel --test",
         "types:check": "phpstan analyse",
         "test": [
+            "Composer\\Config::disableProcessTimeout",
             "@lint:check",
             "@types:check",
             "@php vendor/bin/pest"

@@ -334,7 +334,7 @@ jobs:
             cp .glimpse-baseline.json "$original"
           fi
           problem=$(jq -nr --slurpfile old "$original" --slurpfile new "$received" --rawfile sizes "$RUNNER_TEMP/sizes" '
-            def valid: type == "object" and (.size | type == "number" and . == floor and . >= 0) and (.xxh128 | type == "string") and (.via | type == "string");
+            def valid: type == "object" and (.size | type == "number" and (tojson | test("^(0|-?[1-9][0-9]{0,17})$"))) and (.xxh128 | type == "string") and (.via | type == "string");
             ($old[0].files // {} | if . == [] then {} else . end) as $before
             | $new[0].files as $after
             | ($sizes | split("\u0000")[:-1] | map({key: .[index(" ") + 1:], value: (.[:index(" ")] | tonumber)}) | from_entries) as $size
@@ -346,8 +346,9 @@ jobs:
           if [[ -n "$problem" ]]; then
             refuse "The new baseline $problem."
           fi
-          # Write only the values checked above, in the format of the CLI.
-          jq -a --indent 4 '{_readme, files: (.files | map_values({size: (.size | floor), xxh128, via}))} | del(._readme | nulls)' "$received" > .glimpse-baseline.json
+          # Write only the values checked above, in the format of the CLI. Sizes go
+          # through no function, because that would round the largest ones.
+          jq -a --indent 4 '{_readme, files: (.files | map_values({size, xxh128, via}))} | del(._readme | nulls)' "$received" > .glimpse-baseline.json
 
       # The PR step replaces the branch. A skip added since it was read would be lost.
       - name: Verify that the PR branch did not move
