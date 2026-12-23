@@ -3296,7 +3296,7 @@ test('the init template starts on a push to the listed branches and on a comment
 });
 
 test('this repository uses the workflow that init writes, but at the major tag', function () {
-    $workflow = str_replace('@8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0', '@v1', InitCommand::OPTIMIZE_TEMPLATE, $pins);
+    $workflow = str_replace('@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0', '@v1', InitCommand::OPTIMIZE_TEMPLATE, $pins);
 
     expect($pins)->toBe(2)
         ->and(file_get_contents(base_path(InitCommand::WORKFLOW_PATH)))->toBe($workflow."\n");
@@ -3307,7 +3307,7 @@ test('the init template calls the reusable workflows at the commit of a release 
     expect($matches)->toHaveCount(2);
     foreach ($matches as $match) {
         expect(file_get_contents(base_path($match[1])))->toContain('workflow_call:')
-            ->and($match[2])->toBe('8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0');
+            ->and($match[2])->toBe('2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0');
     }
     expect(InitCommand::OPTIMIZE_TEMPLATE)->not->toContain('runs-on:', 'steps:', 'script:', 'run:');
 });
