@@ -443,6 +443,8 @@ jobs:
               + `\`cpx mathiasgrimm/glimpse-cli skip path/to/image.png --from=${process.env.SHA}\`\n`
               + 'Then commit the image and `.glimpse-baseline.json` together.',
             `<!-- glimpse-source: ${process.env.SHA} -->`,
+            // Glimpse Compare may comment a list of images, see skip-image.yml.
+            '<!-- glimpse-skip-lists: v1 -->',
           ];
 
           // What the last job comments. It adds the link, which needs the PR.
