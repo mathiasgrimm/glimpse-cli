@@ -7,6 +7,7 @@ use MathiasGrimm\GlimpseCli\Commands\Concerns\GuardsApiErrors;
 use MathiasGrimm\GlimpseCli\Commands\Concerns\RetriesImageCalls;
 use MathiasGrimm\GlimpseCli\Glimpse\Config;
 use MathiasGrimm\GlimpseCli\Support\Paths;
+use MathiasGrimm\GlimpseCli\Support\ProtectedFileException;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\ImageResult;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -113,7 +114,7 @@ abstract class GlimpseCommand extends Command
     protected function refuseExistingTarget(string $path): void
     {
         if (file_exists($path) && ! $this->option('force')) {
-            throw new ApiException("{$path} already exists. Use --force to overwrite.");
+            throw new ProtectedFileException("{$path} already exists. Use --force to overwrite.", $path);
         }
     }
 
@@ -169,10 +170,8 @@ abstract class GlimpseCommand extends Command
      */
     private function refuseOwnOutput(string $path): void
     {
-        $this->stdoutIsTarget = Paths::isOpenAs($path, STDOUT);
-
-        if ($this->stdoutIsTarget || Paths::isOpenAs($path, STDERR)) {
-            throw new ApiException("Could not write {$path}: the output of this command goes to the same file. Redirect it somewhere else.");
+        if (Paths::isOpenAs($path, STDOUT) || Paths::isOpenAs($path, STDERR)) {
+            throw new ProtectedFileException("Could not write {$path}: the output of this command goes to the same file. Redirect it somewhere else.", $path);
         }
     }
 

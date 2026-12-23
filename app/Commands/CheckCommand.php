@@ -7,6 +7,7 @@ use MathiasGrimm\GlimpseCli\Commands\Concerns\AnalyzesImages;
 use MathiasGrimm\GlimpseCli\Support\BaselineFile;
 use MathiasGrimm\GlimpseCli\Support\ImageFinder;
 use MathiasGrimm\GlimpseCli\Support\Paths;
+use MathiasGrimm\GlimpseCli\Support\ProtectedFileException;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\Client;
 use MathiasGrimm\GlimpsePhp\SampleProbe;
@@ -44,7 +45,7 @@ class CheckCommand extends GlimpseCommand
             // Optimizing writes to a descriptor directly, without a copy of
             // the old content to put back when the write fails.
             if ($this->option('fix') && Paths::isDescriptor($input)) {
-                throw new ApiException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.");
+                throw new ProtectedFileException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.", $input);
             }
 
             $skipped = 0;

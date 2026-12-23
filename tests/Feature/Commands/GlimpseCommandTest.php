@@ -600,15 +600,70 @@ test('--in-place refuses a target that the output of the command goes to', funct
     ],
 ]);
 
-test('--in-place refuses a target that both streams go to', function () {
+test('a refusal never prints into the image it protects', function (array $command, string $redirect, string $image, string $message, string $stream) {
     createImage('photo.png', 'original');
+    createImage($image, 'original');
 
-    $process = runInShell('exec "$@" > photo.jpg 2>&1', 'jpg', ['optimize', 'photo.png', '--in-place', '--force']);
+    // <> opens the file without emptying it and starts writing at its first
+    // byte, so any output shows up as damage.
+    $process = runInShell('exec "$@" '.$redirect, 'jpg', [...$command, '--no-ansi']);
 
     expect($process->getExitCode())->toBe(1)
-        ->and(file_get_contents('photo.jpg'))->toContain('Redirect it somewhere else.')
+        ->and($process->getOutput())->toBe($stream === 'stdout' ? $message.PHP_EOL : '')
+        ->and($process->getErrorOutput())->toBe($stream === 'stderr' ? $message.PHP_EOL : '')
+        ->and(file_get_contents($image))->toBe('original')
         ->and(file_get_contents('photo.png'))->toBe('original');
+})->with(function () {
+    $own = 'Could not write %s: the output of this command goes to the same file. Redirect it somewhere else.';
+    $taken = '%s already exists. Use --force to overwrite.';
+    $fix = '--fix cannot replace %s: it leads to an open file descriptor. Nothing changed.';
+
+    $commands = [
+        'own output' => [['optimize', 'photo.jpg', '--in-place'], 'photo.jpg', sprintf($own, 'photo.jpg')],
+        'taken target, convert' => [['convert', 'photo.png', '--format', 'jpg', '--in-place'], 'photo.jpg', sprintf($taken, 'photo.jpg')],
+        'taken target, optimize' => [['optimize', 'photo.png', '--in-place'], 'photo.jpg', sprintf($taken, 'photo.jpg')],
+        'taken explicit output' => [['optimize', 'photo.png', '--output', './photo.jpg'], 'photo.jpg', sprintf($taken, './photo.jpg')],
+        'check --fix, STDOUT' => [['check', '/dev/fd/1', '--fix'], 'photo.jpg', sprintf($fix, '/dev/fd/1')],
+        'check --fix, STDERR' => [['check', '/dev/fd/2', '--fix'], 'photo.jpg', sprintf($fix, '/dev/fd/2')],
+    ];
+
+    foreach ($commands as $name => [$command, $image, $message]) {
+        foreach (['' => [], ' --json' => ['--json']] as $suffix => $json) {
+            foreach (['1<>' => 'stderr', '2<>' => 'stdout', 'both' => 'none'] as $redirect => $stream) {
+                // check needs the image on the descriptor that it is given.
+                if (($name === 'check --fix, STDOUT' && $redirect === '2<>') || ($name === 'check --fix, STDERR' && $redirect === '1<>')) {
+                    continue;
+                }
+
+                yield "{$name}{$suffix}, {$redirect}" => [
+                    [...$command, ...$json], $redirect === 'both' ? '1<>photo.jpg 2>&1' : $redirect.$image, $image, $message, $stream,
+                ];
+            }
+        }
+    }
 });
+
+test('a refusal uses the usual stream when that one does not lead into the image', function (array $command, string $redirect, bool $onStderr) {
+    createImage('photo.png', 'original');
+    createImage('photo.jpg', 'taken');
+
+    $process = runInShell('exec "$@" '.$redirect, 'jpg', $command);
+    [$used, $unused] = $onStderr
+        ? [$process->getErrorOutput(), $process->getOutput()]
+        : [$process->getOutput(), $process->getErrorOutput()];
+
+    expect($process->getExitCode())->toBe(1)
+        ->and($used)->toContain(in_array('--fix', $command, true) ? '--fix cannot replace' : 'already exists. Use --force to overwrite.')
+        ->and($unused)->toBe('')
+        ->and(filesOnDisk())->toBe(['photo.jpg' => 'taken', 'photo.png' => 'original']);
+})->with([
+    'taken target' => [['optimize', 'photo.png', '--in-place'], '', false],
+    'taken target, --json' => [['optimize', 'photo.png', '--in-place', '--json'], '', true],
+    'check --fix' => [['check', '/dev/fd/3', '--fix'], '3<>photo.png', false],
+    'check --fix, --json' => [['check', '/dev/fd/3', '--fix', '--json'], '3<>photo.png', true],
+    'taken output that is a pipe' => [['optimize', 'photo.png', '--output', '/dev/stdout'], '', false],
+    'taken output that is the pipe of both streams' => [['optimize', 'photo.png', '--output', '/dev/stdout'], '2>&1', false],
+]);
 
 test('--in-place works while the output goes somewhere else', function (string $redirect, array $files) {
     createImage('photo.jpg', 'taken');

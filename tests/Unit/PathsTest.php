@@ -126,6 +126,9 @@ test('isOpenAs recognizes a stream that leads into the file', function () {
         ->and(Paths::isOpenAs('missing.png', $stream))->toBeFalse()
         ->and(Paths::isOpenAs('photo.png', fopen('php://memory', 'r+')))->toBeFalse();
 
+    // A device is not a file, even when both sides lead to the same one.
+    expect(Paths::isOpenAs('/dev/null', fopen('/dev/null', 'r')))->toBeFalse();
+
     fclose($stream);
 
     expect(Paths::isOpenAs('photo.png', $stream))->toBeFalse()

@@ -84,17 +84,26 @@ final class Paths
     }
 
     /**
-     * Whether an open stream, like STDOUT, leads into the file at the path.
-     * A closed stream or one that cannot be examined leads nowhere.
+     * Whether an open stream, like STDOUT, leads into the regular file at
+     * the path. A closed stream or one that cannot be examined leads
+     * nowhere, and a terminal, a pipe or a device is not a file.
      */
     public static function isOpenAs(string $path, mixed $stream): bool
     {
         clearstatcache(true);
 
-        $file = @stat($path);
+        // macOS resolves a path like /dev/stdout to /dev/fd/N and reports
+        // another device number for the file there, so the descriptor itself
+        // is examined.
+        $descriptor = preg_match('#^/dev/fd/(\d+)$#D', (string) realpath($path), $matches) === 1
+            ? @fopen("php://fd/{$matches[1]}", 'r')
+            : false;
+
+        $file = $descriptor === false ? @stat($path) : fstat($descriptor);
         $open = is_resource($stream) ? @fstat($stream) : false;
 
         return $file !== false && $open !== false && $file['ino'] !== 0
+            && ($file['mode'] & 0170000) === 0100000
             && $file['dev'] === $open['dev'] && $file['ino'] === $open['ino'];
     }
 
