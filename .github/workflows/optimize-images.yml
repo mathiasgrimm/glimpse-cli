@@ -13,6 +13,11 @@ on:
         type: string
         required: false
         default: ''
+      comments:
+        description: Whether to comment the quality scores on the images, on the 50 lowest at most.
+        type: boolean
+        required: false
+        default: true
     secrets:
       GLIMPSE_TOKEN:
         description: Optional personal Glimpse token for higher limits.
@@ -229,6 +234,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       pull: ${{ steps.pull.outputs.pull-request-number }}
+      commit: ${{ steps.pull.outputs.pull-request-head-sha }}
+      comments: ${{ steps.description.outputs.comments }}
     steps:
       # With some history, because the branch may have moved in the meantime.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -370,6 +377,7 @@ jobs:
       # from the other job: use numbers only, and only for the exact bytes that
       # were applied above. File names can hold anything, so they are encoded.
       - name: Describe the images
+        id: description
         shell: bash
         env:
           SHA: ${{ steps.original.outputs.sha }}
@@ -407,11 +415,13 @@ jobs:
             }
           }
 
-          const images = lines.map((line) => {
+          const received = lines.map((line) => {
             const [, before, after, blob, newBlob, size, newSize, path] = line.match(/^(\w+) (\w+) (\w+) (\w+) (\d+) (\d+) ([^]*)$/);
             const [score, psnr] = scores.get(`${before} ${after}`) ?? [null, null];
             return { path, blob, newBlob, size: Number(size), newSize: Number(newSize), score, psnr };
           });
+          // An image without a new version is not part of the PR.
+          const images = received.filter(({ blob, newBlob }) => blob !== newBlob);
           // The images to look at first: without a score, then the lowest.
           images.sort((a, b) => (a.score ?? -Infinity) - (b.score ?? -Infinity) || (a.path < b.path ? -1 : 1));
 
@@ -434,6 +444,20 @@ jobs:
               + 'Then commit the image and `.glimpse-baseline.json` together.',
             `<!-- glimpse-source: ${process.env.SHA} -->`,
           ];
+
+          // What the last job comments. It adds the link, which needs the PR.
+          const comments = images.filter(({ path }) => !path.includes('\uFFFD')).slice(0, 50).map(({ path, blob, newBlob, size, newSize, score, psnr }) => ({
+            path,
+            // As in an address, also without what ends a link in Markdown.
+            file: path.split('/').map((part) => encodeURIComponent(part).replace(/[()'*!]/g, (letter) => `%${letter.charCodeAt(0).toString(16)}`)).join('/'),
+            text: `**${score === null ? 'No SSIMULACRA2 score' : `SSIMULACRA2 ${score.toFixed(2)}`}${psnr === null ? '' : `, PSNR ${psnr.toFixed(2)} dB`}** (${bytes(size)} to ${bytes(newSize)}, ${saved(size, newSize)} saved)`,
+            marker: `<!-- glimpse-image: ${newBlob.slice(0, 16)} ${blob.slice(0, 16)} -->`,
+          }));
+          // The value has to fit into one environment variable.
+          while (JSON.stringify(comments).length > 60000) {
+            comments.pop();
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `comments=${JSON.stringify(comments)}\n`);
 
           const scored = images.filter(({ score, psnr }) => score !== null || psnr !== null);
           for (let kept = scored.length; kept > 0; kept = Math.floor(kept * 0.9)) {
@@ -528,3 +552,51 @@ jobs:
             link="**[Compare the images before and after in Glimpse Compare]($url)**"
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PULL" -f body="$link"$'\n\n'"$body" > /dev/null
           fi
+
+      # One review, so that people get one notification. A comment that is
+      # already there for the same two versions of an image is not repeated.
+      - name: Comment the scores on the images
+        if: inputs.comments
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ needs.publish.outputs.pull }}
+          COMMIT: ${{ needs.publish.outputs.commit }}
+          COMMENTS: ${{ needs.publish.outputs.comments }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/comments?per_page=100" |
+            jq -s 'add // [] | map(select(.user.login == "github-actions[bot]") | {path, body})' > "$RUNNER_TEMP/existing"
+          jq -c --slurpfile existing "$RUNNER_TEMP/existing" \
+            '.[] | . as $new | select(any($existing[0][]; .path == $new.path and (.body | contains($new.marker))) | not)' <<< "$COMMENTS" > "$RUNNER_TEMP/new"
+          if [[ ! -s "$RUNNER_TEMP/new" ]]; then
+            exit 0
+          fi
+
+          # An attempt that failed halfway leaves a review that nobody can see,
+          # and GitHub allows only one of those. Its text tells it from a review
+          # that another workflow is working on, even one that quotes it.
+          summary='Quality scores from Glimpse, compared with the original images.'$'\n\n''<!-- glimpse-score-comments -->'
+          pull=$(gh api graphql \
+            -f query='query($owner: String!, $name: String!, $pull: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pull) { id state headRefOid reviews(states: PENDING, first: 10) { nodes { id body viewerDidAuthor } } } } }' \
+            -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" -F pull="$PULL" | jq -ce '.data.repository.pullRequest')
+          if [[ $(jq -r '"\(.state) \(.headRefOid)"' <<< "$pull") != "OPEN $COMMIT" ]]; then
+            echo '::notice::The PR changed in the meantime, so its images get no comments from this run.'
+            exit 0
+          fi
+          for review in $(jq -r --arg summary "$summary" '.reviews.nodes[] | select(.viewerDidAuthor and .body == $summary) | .id' <<< "$pull"); do
+            gh api graphql -f query='mutation($review: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $review}) { clientMutationId } }' -f review="$review" > /dev/null
+          done
+
+          review=$(gh api graphql \
+            -f query='mutation($pull: ID!, $commit: GitObjectID!, $body: String!) { addPullRequestReview(input: {pullRequestId: $pull, commitOID: $commit, body: $body}) { pullRequestReview { id } } }' \
+            -f pull="$(jq -r .id <<< "$pull")" -f commit="$COMMIT" -f body="$summary" | jq -er '.data.addPullRequestReview.pullRequestReview.id')
+          while IFS= read -r comment; do
+            body=$(jq -r --arg url "https://glimpseimg.com/compare#$GITHUB_REPOSITORY/pull/$PULL/" \
+              '"\(.text)\n\n[Compare before and after](\($url)\(.file))\n\nTo keep the original image, reply `glimpse skip`.\n\n\(.marker)"' <<< "$comment")
+            gh api graphql \
+              -f query='mutation($review: ID!, $path: String!, $body: String!) { addPullRequestReviewThread(input: {pullRequestReviewId: $review, path: $path, body: $body, subjectType: FILE}) { thread { id } } }' \
+              -f review="$review" -f path="$(jq -r .path <<< "$comment")" -f body="$body" | jq -e '.data.addPullRequestReviewThread.thread.id' > /dev/null
+          done < "$RUNNER_TEMP/new"
+          gh api graphql \
+            -f query='mutation($review: ID!) { submitPullRequestReview(input: {pullRequestReviewId: $review, event: COMMENT}) { pullRequestReview { state } } }' \
+            -f review="$review" | jq -e '.data.submitPullRequestReview.pullRequestReview.state' > /dev/null

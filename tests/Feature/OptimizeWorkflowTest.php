@@ -232,8 +232,17 @@ final class OptimizeRun
     /** @var array<string, mixed> The event that starts the workflow. */
     public array $event;
 
-    /** The number of the PR that the publish job opened. */
-    private string $pull = '';
+    /** @var array<string, bool|string> The inputs of the caller. */
+    public array $inputs = ['quality' => '', 'threshold' => '', 'comments' => true];
+
+    /** @var list<array{state: string, commit: string, body: string, comments: list<array{path: string, body: string}>}> The reviews of the bot on GitHub. */
+    public array $reviews = [];
+
+    /** @var list<array<string, mixed>> Reviews of a person that say the same as the bot. */
+    public array $copied = [];
+
+    /** @var array<string, string> The outputs of the publish job. */
+    public array $described = [];
 
     private int $run = 0;
 
@@ -252,17 +261,63 @@ final class OptimizeRun
         match ($argv[$i]) {
             '-f' => [$name, $fields[$name]] = explode('=', $argv[++$i], 2),
             '-H' => $header = $argv[++$i],
+            '-F' => [$name, $fields[$name]] = explode('=', $argv[++$i], 2),
             '--method' => $method = $argv[++$i],
+            '--paginate' => $paginate = true,
             default => $words[] = $argv[$i],
         };
     }
     $call = $words[0];
     file_put_contents($run['calls'], json_encode(['gh', $call, getenv('GH_TOKEN')])."\n", FILE_APPEND);
-    if (count($words) !== 1 || ($run['ghFails'] !== '' && str_contains(($method ?? 'GET').' '.$call, $run['ghFails']))) {
+    // The first word of a GraphQL call that is not about a branch.
+    preg_match('/^(?:mutation|query)\(.*?\) \{ (\w+)(?=.*(reviews)?)/', $fields['query'] ?? '', $operation);
+    $operation = str_contains($fields['query'] ?? '', 'reviews(') ? 'reviews' : ($operation[1] ?? '');
+    if (count($words) !== 1 || ($run['ghFails'] !== '' && $operation !== '' && str_contains($operation.' '.($fields['path'] ?? ''), $run['ghFails'])) || ($run['ghFails'] !== '' && str_contains(($method ?? 'GET').' '.$call, $run['ghFails']))) {
         fwrite(STDERR, "gh: Server Error (HTTP 500)\n");
         exit(1);
     }
-    if ($call === 'graphql') {
+    if (is_file($run['reviews'])) {
+        $run['botReviews'] = json_decode(file_get_contents($run['reviews']), true);
+    }
+    $answer = function (array $reviews, array $data) use ($run, $operation): never {
+        file_put_contents($run['reviews'], json_encode($reviews));
+        // GitHub did it, but the answer got lost.
+        if ($run['ghFails'] === 'after '.$operation) {
+            exit(1);
+        }
+        exit(json_encode(['data' => $data]));
+    };
+    $pending = array_search('PENDING', array_column($run['botReviews'], 'state'), true);
+    if ($operation === 'reviews') {
+        [$fields['owner'], $fields['name'], $fields['pull']] === ['owner', 'repo', '7'] || exit(1);
+        echo json_encode(['data' => ['repository' => ['pullRequest' => ['id' => 'PR_7', 'state' => 'OPEN', 'headRefOid' => $git('rev-parse', 'refs/heads/automation/glimpse-main'), 'reviews' => ['nodes' => [
+            ['id' => 'somebody else', 'body' => '<!-- glimpse-score-comments -->', 'viewerDidAuthor' => false],
+            ...($pending === false ? [] : [['id' => 'R_'.$pending, 'body' => $run['botReviews'][$pending]['body'], 'viewerDidAuthor' => true]]),
+        ]]]]]]);
+    } elseif ($operation === 'deletePullRequestReview' && $fields['review'] === 'R_'.$pending) {
+        unset($run['botReviews'][$pending]);
+        $answer(array_values($run['botReviews']), ['deletePullRequestReview' => []]);
+    } elseif ($operation === 'addPullRequestReview' && $pending === false && $fields['pull'] === 'PR_7') {
+        $run['botReviews'][] = ['state' => 'PENDING', 'commit' => $fields['commit'], 'body' => $fields['body'], 'comments' => []];
+        $answer($run['botReviews'], ['addPullRequestReview' => ['pullRequestReview' => ['id' => 'R_'.array_key_last($run['botReviews'])]]]);
+    } elseif ($operation === 'addPullRequestReviewThread' && $fields['review'] === 'R_'.$pending && str_contains($fields['query'], 'subjectType: FILE')
+        // Only a file that the PR changes can get a comment.
+        && $git('--literal-pathspecs', 'diff', '--name-only', 'main...automation/glimpse-main', '--', $fields['path']) !== '') {
+        $run['botReviews'][$pending]['comments'][] = ['path' => $fields['path'], 'body' => $fields['body']];
+        $answer($run['botReviews'], ['addPullRequestReviewThread' => ['thread' => ['id' => 'T']]]);
+    } elseif ($operation === 'submitPullRequestReview' && $fields['review'] === 'R_'.$pending && str_contains($fields['query'], 'event: COMMENT')) {
+        $run['botReviews'][$pending]['state'] = 'COMMENTED';
+        $answer($run['botReviews'], ['submitPullRequestReview' => ['pullRequestReview' => ['state' => 'COMMENTED']]]);
+    } elseif ($call === 'repos/owner/repo/pulls/7/comments?per_page=100') {
+        // A person can copy a comment of the bot. Each page is its own list.
+        foreach ([['user' => 'somebody', 'reviews' => $run['copied']], ['user' => 'github-actions[bot]', 'reviews' => $run['botReviews']]] as $page) {
+            $comments = array_merge(...array_column(array_filter($page['reviews'], fn (array $review): bool => $review['state'] !== 'PENDING'), 'comments'));
+            echo json_encode(array_map(fn (array $comment): array => $comment + ['user' => ['login' => $page['user']]], $comments));
+            if (! isset($paginate)) {
+                break;
+            }
+        }
+    } elseif ($call === 'graphql') {
         if ([$fields['owner'], $fields['name']] !== ['owner', 'repo']) {
             exit(1);
         }
@@ -634,7 +689,7 @@ final class OptimizeRun
             }
         }
 
-        $this->pull = $this->job('optimize-images.yml', 'publish', $needs)['pull'] ?? '';
+        $this->described = $this->job('optimize-images.yml', 'publish', $needs);
 
         return $this;
     }
@@ -645,7 +700,11 @@ final class OptimizeRun
         if (is_dir($this->directory('link'))) {
             rename($this->directory('link'), $this->directory('link '.uniqid()));
         }
-        $this->job('optimize-images.yml', 'link', ['needs.publish.outputs.pull' => $this->pull]);
+        $needs = [];
+        foreach (array_keys(workflowJob(workflow('optimize-images.yml'), 'publish')['outputs']) as $name) {
+            $needs["needs.publish.outputs.{$name}"] = $this->described[$name] ?? '';
+        }
+        $this->job('optimize-images.yml', 'link', $needs);
 
         return $this;
     }
@@ -674,8 +733,9 @@ final class OptimizeRun
             'github.token' => $name.'-token',
             'secrets.GITHUB_TOKEN' => $name.'-token',
             'secrets.GLIMPSE_TOKEN' => 'personal-token',
-            'inputs.quality' => '',
-            'inputs.threshold' => '',
+            'inputs.quality' => $this->inputs['quality'],
+            'inputs.threshold' => $this->inputs['threshold'],
+            'inputs.comments' => $this->inputs['comments'],
             'job.workflow_repository' => 'mathiasgrimm/glimpse-cli',
             'job.workflow_sha' => str_repeat('c', 40),
             'runner.temp' => $temp,
@@ -724,6 +784,9 @@ final class OptimizeRun
                 'permissions' => $this->permissions,
                 'replies' => $temp.'/replies',
                 'body' => $temp.'/new-body',
+                'reviews' => $temp.'/reviews',
+                'botReviews' => $this->reviews,
+                'copied' => $this->copied,
                 'scores' => $this->scores,
             ], JSON_THROW_ON_ERROR));
             file_put_contents($this->root.'/before-push', implode('', array_map(fn (string $line): string => $line."\n", $this->beforePush)));
@@ -748,6 +811,10 @@ final class OptimizeRun
             if (is_file($temp.'/replies')) {
                 array_push($this->replies, ...array_map(fn (string $line): array => json_decode($line, true), file($temp.'/replies')));
                 unlink($temp.'/replies');
+            }
+            if (is_file($temp.'/reviews')) {
+                $this->reviews = json_decode(file_get_contents($temp.'/reviews'), true);
+                unlink($temp.'/reviews');
             }
             if (is_file($temp.'/new-body')) {
                 $this->pulls[0]['body'] = file_get_contents($temp.'/new-body');
@@ -814,7 +881,7 @@ final class OptimizeRun
         } elseif ($id === 'peter-evans/create-pull-request') {
             $this->pullRequest($with, $workspace);
 
-            return $this->published === [] ? [] : ['pull-request-number' => '7'];
+            return $this->published === [] ? [] : ['pull-request-number' => '7', 'pull-request-head-sha' => $this->head($with['branch'])];
         } else {
             expect($id)->toBe('shivammathur/setup-php');
         }
@@ -1044,7 +1111,7 @@ test('the reusable workflows give tokens only to the steps that need them', func
             'Verify that the PR branch did not move' => ['github.token'],
             'peter-evans/create-pull-request' => ['secrets.GITHUB_TOKEN'],
         ],
-        'link' => ['Link to Glimpse Compare' => ['github.token']],
+        'link' => ['Link to Glimpse Compare' => ['github.token'], 'Comment the scores on the images' => ['github.token']],
     ]],
     ['skip-image.yml', [
         'check' => [
@@ -1108,7 +1175,7 @@ test('the reusable workflows run their steps in a safe order and never past a fa
         'Verify and apply the images' => "needs.process.outputs.changed == 'true'",
         'Verify and apply the baseline' => "needs.process.outputs.changed == 'true'",
     ]],
-    ['optimize-images.yml', 'link', ['Link to Glimpse Compare']],
+    ['optimize-images.yml', 'link', ['Link to Glimpse Compare', 'Comment the scores on the images'], ['Comment the scores on the images' => 'inputs.comments']],
     ['skip-image.yml', 'check', [
         'Check that the commenter can write',
         'shivammathur/setup-php',
@@ -1198,10 +1265,11 @@ test('the optimization workflow checks out the destination branch without keepin
 test('the optimization workflow inputs and token are optional', function () {
     $call = workflow('optimize-images.yml')['on']['workflow_call'];
 
-    expect(array_keys($call['inputs']))->toEqualCanonicalizing(['quality', 'threshold']);
-    foreach ($call['inputs'] as $input) {
-        expect($input)->toMatchArray(['type' => 'string', 'required' => false, 'default' => '']);
+    expect(array_keys($call['inputs']))->toEqualCanonicalizing(['quality', 'threshold', 'comments']);
+    foreach (['quality', 'threshold'] as $name) {
+        expect($call['inputs'][$name])->toMatchArray(['type' => 'string', 'required' => false, 'default' => '']);
     }
+    expect($call['inputs']['comments'])->toMatchArray(['type' => 'boolean', 'required' => false, 'default' => true]);
     expect($call['secrets']['GLIMPSE_TOKEN']['required'])->toBeFalse();
 });
 
@@ -1391,7 +1459,7 @@ test('the optimization workflow publishes only the optimized images and the base
  * path, sizes, and what the report says about them.
  *
  * @param  list<array{path: string, size?: int, newSize?: int, score?: mixed, psnr?: mixed}>  $images
- * @return array{body: string, log: string, scores: list<array{string, string, float|int|null, float|int|null}>|null}
+ * @return array{body: string, log: string, comments: list<array{path: string, file: string, text: string, marker: string}>, scores: list<array{string, string, float|int|null, float|int|null}>|null}
  */
 function describeImages(array $images, ?Closure $change = null): array
 {
@@ -1410,12 +1478,12 @@ function describeImages(array $images, ?Closure $change = null): array
     $change && $change($temp.'/received/scores.json');
 
     $step = workflowStep(workflow('optimize-images.yml'), 'Describe the images', 'publish');
-    $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', $step['run']], null, ['RUNNER_TEMP' => $temp, 'SHA' => str_repeat('d', 40)]);
+    $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', $step['run']], null, ['RUNNER_TEMP' => $temp, 'SHA' => str_repeat('d', 40), 'GITHUB_OUTPUT' => $temp.'/output']);
     $process->mustRun();
     $body = file_get_contents($temp.'/body.md');
     $block = preg_match('/^<!-- glimpse-scores: v1 ([A-Za-z0-9+\/=]+) -->$/m', $body, $match) ? $match[1] : null;
 
-    return ['body' => $body, 'log' => $process->getOutput(), 'scores' => $block === null ? null : json_decode(gzdecode(base64_decode($block)), true)];
+    return ['body' => $body, 'log' => $process->getOutput(), 'comments' => json_decode(substr(file_get_contents($temp.'/output'), strlen('comments=')), true), 'scores' => $block === null ? null : json_decode(gzdecode(base64_decode($block)), true)];
 }
 
 test('the PR shows the scores of its images and links to Glimpse Compare', function () {
@@ -1462,14 +1530,16 @@ test('the PR shows the scores of its images and links to Glimpse Compare', funct
     $link = '**[Compare the images before and after in Glimpse Compare](https://glimpseimg.com/compare#owner/repo/pull/7)**';
     expect($run->results['link'])->toBe('success')
         ->and($run->pulls[0]['body'])->toBe($link."\n\n".rtrim($body))
-        ->and(array_slice($run->calls('gh'), -2))->toBe([['gh', 'repos/owner/repo/pulls/7', 'link-token'], ['gh', 'repos/owner/repo/pulls/7', 'link-token']]);
+        ->and(array_values(array_filter($run->calls('gh'), fn (array $call): bool => $call[1] === 'repos/owner/repo/pulls/7')))
+        ->toBe([['gh', 'repos/owner/repo/pulls/7', 'link-token'], ['gh', 'repos/owner/repo/pulls/7', 'link-token']]);
 
     // Repeating the job adds nothing.
     $linked = $run->pulls[0]['body'];
     $calls = count($run->calls('gh'));
     $run->link();
     expect($run->pulls[0]['body'])->toBe($linked)
-        ->and($run->calls('gh'))->toHaveCount($calls + 1);
+        // It only reads the description and the comments.
+        ->and($run->calls('gh'))->toHaveCount($calls + 2);
 
     // The next run still finds what it needs in this text.
     expect($run->run()->results)->toBe(['process' => 'success', 'publish' => 'skipped']);
@@ -1512,6 +1582,159 @@ test('an image that Git changes on its way into a commit has no scores', functio
         ->and($run->pulls[0]['body'])->toContain('| <code>images/photo.png</code> | - | - |')
         ->and($run->pulls[0]['body'])->not->toContain('glimpse-scores');
 })->with(['an honest report' => null, 'a forged report' => 'unscored']);
+
+test('each image gets one comment with its scores, all in one review', function () {
+    $run = optimizeRun();
+    $odd = "images/a (1) #2%\n'ü'.png";
+    $other = strtoupper(str_repeat('waste', 20));
+    $run->commit([$odd => Images::png().$other]);
+    $run->images[$odd] = Images::png();
+    $run->scores = ['images/photo.png' => [91.236, 43.7], $odd => [null, null]];
+    $run->run()->link();
+    $size = strlen(wasteful(Images::png()));
+    $newSize = strlen(Images::png());
+    $saved = sprintf('%.1f%%', ($size - $newSize) / $size * 100);
+    $blob = fn (string $contents): string => substr(sha1('blob '.strlen($contents)."\0".$contents), 0, 16);
+    $body = fn (string $scores, string $file, string $original): string => <<<MD
+        **{$scores}** ({$size} B to {$newSize} B, {$saved} saved)
+
+        [Compare before and after](https://glimpseimg.com/compare#owner/repo/pull/7/{$file})
+
+        To keep the original image, reply `glimpse skip`.
+
+        <!-- glimpse-image: {$blob(Images::png())} {$blob($original)} -->
+        MD;
+
+    expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->reviews)->toBe([[
+            'state' => 'COMMENTED',
+            'commit' => $run->head('automation/glimpse-main'),
+            'body' => "Quality scores from Glimpse, compared with the original images.\n\n<!-- glimpse-score-comments -->",
+            'comments' => [
+                ['path' => $odd, 'body' => $body('No SSIMULACRA2 score', 'images/a%20%281%29%20%232%25%0A%27%C3%BC%27.png', Images::png().$other)],
+                ['path' => 'images/photo.png', 'body' => $body('SSIMULACRA2 91.24, PSNR 43.70 dB', 'images/photo.png', wasteful(Images::png()))],
+            ],
+        ]])
+        ->and(rawurldecode('images/a%20%281%29%20%232%25%0A%27%C3%BC%27.png'))->toBe($odd);
+});
+
+test('a later run only comments on images that changed', function () {
+    $run = optimizeRun()->run()->link();
+    expect($run->reviews)->toHaveCount(1);
+
+    // Another commit replaces the PR, with the same image and a new one.
+    $run->commit(['images/new.png' => wasteful(Images::png())]);
+    $run->images['images/new.png'] = Images::png();
+    $run->run()->link();
+    expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
+        ->and(array_map(fn (array $review): array => array_column($review['comments'], 'path'), $run->reviews))->toBe([['images/photo.png'], ['images/new.png']]);
+
+    // The original changed, so the old comment is about something else.
+    $run->commit(['images/photo.png' => Images::png().'more waste']);
+    $run->run()->link();
+    expect(array_column($run->reviews[2]['comments'], 'path'))->toBe(['images/photo.png']);
+
+    $run->commit(['README.md' => 'Something else']);
+    $run->run()->link();
+    expect($run->reviews)->toHaveCount(3);
+});
+
+test('only a comment of the bot counts as already there', function () {
+    $run = optimizeRun()->run()->link();
+    $run->copied = $run->reviews;
+    $run->reviews = [];
+    $run->link();
+
+    expect(array_column($run->reviews[0]['comments'], 'path'))->toBe(['images/photo.png']);
+});
+
+test('comments that failed halfway can be repeated', function (string $fails) {
+    $run = optimizeRun();
+    $run->commit(['images/new.png' => wasteful(Images::png())]);
+    $run->images['images/new.png'] = Images::png();
+    $run->ghFails = $fails;
+    $run->run()->link();
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success', 'link' => 'failure'])
+        ->and(in_array('COMMENTED', array_column($run->reviews, 'state')))->toBe($fails === 'after submitPullRequestReview');
+
+    $run->ghFails = '';
+    $run->results = [];
+    $run->link();
+    expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->reviews)->toHaveCount(1)
+        ->and($run->reviews[0]['state'])->toBe('COMMENTED')
+        ->and(array_column($run->reviews[0]['comments'], 'path'))->toBe(['images/new.png', 'images/photo.png']);
+})->with(['pulls/7/comments', 'reviews', 'addPullRequestReview ', 'addPullRequestReviewThread images/photo.png', 'submitPullRequestReview', 'after addPullRequestReview', 'after addPullRequestReviewThread', 'after submitPullRequestReview']);
+
+test('the unfinished review of another workflow stays', function (string $body) {
+    $run = optimizeRun()->run();
+    $run->reviews = $others = [['state' => 'PENDING', 'commit' => 'x', 'body' => $body, 'comments' => [['path' => 'README.md', 'body' => 'Work in progress']]]];
+    $run->link();
+    expect($run->results['link'])->toBe('failure')
+        ->and($run->reviews)->toBe($others);
+
+    // It can be repeated after that workflow is done.
+    $run->reviews[0]['state'] = 'COMMENTED';
+    $run->results = [];
+    $run->link();
+    expect($run->results['link'])->toBe('success')
+        ->and($run->reviews)->toHaveCount(2);
+})->with([
+    'Not from Glimpse',
+    "> Quality scores from Glimpse, compared with the original images.\n\n<!-- glimpse-score-comments -->\n\nA quote",
+]);
+
+test('a late repetition does not comment on a PR that has moved on', function () {
+    $run = optimizeRun()->run();
+    $run->commit(['README.md' => 'Something else'], 'automation/glimpse-main');
+    $run->link();
+
+    expect($run->results['link'])->toBe('success')
+        ->and($run->logs['Comment the scores on the images'])->toContain('::notice::The PR changed in the meantime')
+        ->and($run->reviews)->toBe([]);
+});
+
+test('an image without a new version is not mentioned', function () {
+    $run = optimizeRun()->process();
+    file_put_contents($run->artifact('images/done.png'), Images::png());
+    $run->publish()->link();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success', 'link' => 'success'], implode("\n", $run->logs))
+        ->and($run->pulls[0]['body'])->toContain('**1 image, ')
+        ->and($run->pulls[0]['body'])->not->toContain('done.png')
+        ->and(array_column($run->reviews[0]['comments'], 'path'))->toBe(['images/photo.png']);
+});
+
+test('the comments can be turned off', function () {
+    $run = optimizeRun();
+    $run->inputs['comments'] = false;
+    $run->run()->link();
+
+    expect($run->results['link'])->toBe('success')
+        ->and($run->pulls[0]['body'])->toContain('](https://glimpseimg.com/compare#owner/repo/pull/7)')
+        ->and($run->reviews)->toBe([])
+        ->and($run->logs)->not->toHaveKey('Comment the scores on the images');
+});
+
+test('at most 50 images get a comment, the lowest scores first', function (int $count, string $path, int $expected) {
+    $described = describeImages(array_map(fn (int $i): array => ['path' => sprintf($path, $i), 'score' => 90 - $i / 100], range(1, $count)));
+
+    expect(count($described['comments']))->toBe($expected)
+        ->and($described['comments'][0]['path'])->toBe(sprintf($path, $count))
+        ->and(strlen(json_encode($described['comments'])))->toBeLessThan(120000);
+})->with([
+    [60, 'images/%d.png', 50],
+    [50, 'images/%d.png', 50],
+    // They must also fit into an environment variable.
+    [60, str_repeat('folder/', 300).'%d.png', 13],
+]);
+
+test('an image whose name is not valid UTF-8 gets no comment', function () {
+    $described = describeImages([['path' => 'a.png']], fn (string $report) => file_put_contents(dirname($report, 2).'/applied', str_replace('a.png', "\xE9.png", file_get_contents(dirname($report, 2).'/applied'))));
+
+    expect($described['comments'])->toBe([])
+        ->and($described['body'])->toContain('**1 image, ');
+});
 
 test('a run that closes the PR or opens none has nothing to link', function () {
     $run = optimizeRun()->run();
