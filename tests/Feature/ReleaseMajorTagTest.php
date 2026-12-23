@@ -66,6 +66,7 @@ beforeEach(function () {
     releaseGit('remote', 'add', 'origin', releaseRemote());
     releaseGit('add', '.');
     $this->first = releaseVersion('v1.0.0');
+    releasePins("@$this->first # v1.0.0");
     $this->current = releaseVersion('v1.1.0');
     releaseGit('push', '-u', 'origin', 'main', $this->current.':refs/tags/v1');
 });
@@ -102,6 +103,30 @@ function releaseEnvironment(): array
 function releaseGit(string ...$arguments): string
 {
     return trim((new Process(['git', ...$arguments], workspace(), releaseEnvironment()))->mustRun()->getOutput());
+}
+
+/**
+ * Stage the real init command with these workflow pins, so the check has to
+ * know how they are written there.
+ */
+function releasePins(string $first, ?string $second = null): void
+{
+    $pins = [$first, $second ?? $first];
+    $code = preg_replace_callback(
+        '~(uses: mathiasgrimm/glimpse-cli/[^@]+)@.+~',
+        function (array $match) use (&$pins): string {
+            return $match[1].array_shift($pins);
+        },
+        (string) file_get_contents(base_path('app/Commands/InitCommand.php')),
+        count: $count,
+    );
+    expect($count)->toBe(2);
+
+    if (! is_dir(workspace().'/app/Commands')) {
+        mkdir(workspace().'/app/Commands', 0755, true);
+    }
+    file_put_contents(workspace().'/app/Commands/InitCommand.php', $code);
+    releaseGit('add', 'app');
 }
 
 function releaseMake(string ...$arguments): Process
@@ -479,6 +504,95 @@ test('a release is built and published without moving the major tag', function (
         ->and($process->getOutput())->toContain('try the workflows live at that commit')
         ->and(str_contains($process->getOutput(), 'make update-major-tag VERSION='.$version))->toBe(! $prerelease);
 })->with([['v1.2.0', false], ['v1.2.0-rc.1', true]]);
+
+test('a release warns when init does not pin the newest stable tag', function (array $tags, string $pinned, ?string $newest) {
+    foreach ($tags as $tag) {
+        releaseGit('push', 'origin', "$this->current:refs/tags/$tag");
+    }
+    $commit = $pinned === 'v1.0.0' ? $this->first : $this->current;
+    releasePins("@$commit # $pinned");
+    releaseGit('commit', '--allow-empty', '-qm', 'Set the pins');
+    releaseGit('push', 'origin', 'main');
+
+    $process = releaseMake('release', 'VERSION=v3.0.0');
+
+    expect($process->isSuccessful())->toBeTrue($process->getErrorOutput())
+        ->and(releaseCommands())->toContain('gh release create v3.0.0');
+    if ($newest === null) {
+        expect($process->getErrorOutput())->not->toContain('Warning');
+    } else {
+        expect($process->getErrorOutput())->toContain("Warning: init pins the workflows to $pinned, but the newer stable tag $newest exists on origin.");
+    }
+})->with([
+    'an older one' => [[], 'v1.0.0', 'v1.1.0'],
+    'compared as numbers' => [['v1.9.0', 'v1.10.0'], 'v1.0.0', 'v1.10.0'],
+    'another major' => [['v2.0.0'], 'v1.1.0', 'v2.0.0'],
+    'the newest one' => [[], 'v1.1.0', null],
+    'a newer prerelease' => [['v1.2.0-rc.1', 'v2'], 'v1.1.0', null],
+]);
+
+test('a release accepts a pin of the commit of an annotated tag', function () {
+    $commit = releaseVersion('v1.2.0', annotated: true);
+    releasePins("@$commit # v1.2.0");
+    releaseGit('commit', '-qm', 'Set the pins');
+    releaseGit('push', 'origin', 'main');
+
+    expect(releaseMake('release', 'VERSION=v1.3.0')->isSuccessful())->toBeTrue();
+});
+
+test('a release refuses workflow pins that are not the commit of a stable release', function (Closure $pins, string $message) {
+    releasePins(...$pins->call($this));
+    releaseGit('commit', '-qm', 'Set the pins');
+    releaseGit('push', 'origin', 'main');
+
+    expectReleaseRefusal(['release', 'VERSION=v1.2.0'], $message);
+
+    expect(releaseCommands())->toBe('');
+})->with([
+    'different commits' => [fn () => ["@$this->first # v1.0.0", "@$this->current # v1.1.0"], 'are not the same'],
+    'different comments' => [fn () => ["@$this->first # v1.0.0", "@$this->first # v1.1.0"], 'are not the same'],
+    'one without a comment' => [fn () => ["@$this->first # v1.0.0", "@$this->first"], 'are not the same'],
+    'no comment' => [fn () => ["@$this->first"], 'must be a full commit with its version'],
+    'major tag' => [fn () => ['@v1'], 'must be a full commit with its version'],
+    'short commit' => [fn () => ['@'.substr($this->first, 0, 12).' # v1.0.0'], 'must be a full commit with its version'],
+    'major version' => [fn () => ["@$this->current # v1"], 'must be a full commit with its version'],
+    'prerelease' => [fn () => ["@$this->first # v1.0.0-rc.1"], 'must be a full commit with its version'],
+    'the commit of another tag' => [fn () => ["@$this->current # v1.0.0"], 'are not the commit of v1.0.0 on origin'],
+    'a tag that is not on origin' => [
+        function () {
+            releaseGit('tag', 'v1.1.5', $this->first);
+
+            return ["@$this->first # v1.1.5"];
+        },
+        'name v1.1.5, which does not exist on origin',
+    ],
+]);
+
+test('a release refuses when it cannot find the workflow pins', function (string $code) {
+    file_put_contents(workspace().'/app/Commands/InitCommand.php', $code);
+    releaseGit('add', 'app');
+    releaseGit('commit', '-qm', 'Change the command');
+    releaseGit('push', 'origin', 'main');
+
+    expectReleaseRefusal(['release', 'VERSION=v1.2.0'], 'Could not find both workflow pins');
+})->with(['', 'uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@v1']);
+
+test('a release refuses when Git gives no answer about origin', function (string $answer, string $message) {
+    file_put_contents($this->configHome.'/bin/git', sprintf(
+        "#!/bin/sh\n[ \"\$1\" != ls-remote ] || { %s; }\nexec %s \"\$@\"\n",
+        $answer, escapeshellarg((string) (new ExecutableFinder)->find('git')),
+    ));
+    chmod($this->configHome.'/bin/git', 0755);
+
+    $process = releaseMake('release', 'VERSION=v1.2.0');
+
+    expect($process->isSuccessful())->toBeFalse()
+        ->and($process->getErrorOutput())->toContain($message)
+        ->and(releaseCommands())->toBe('');
+})->with([
+    'failure' => ['exit 128', 'Could not read origin'],
+    'nothing' => ['exit 0', 'Could not understand the refs of origin.'],
+]);
 
 test('a release does not overwrite a main that moved while it was built', function () {
     $other = releaseGit('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'Pushed by somebody else');

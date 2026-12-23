@@ -21,6 +21,7 @@ class InitCommand extends Command
         {--update-baseline : Seed the baseline by scanning the current directory (runs analyze . --update-baseline)}
         {--workflow : Add the check and optimize GitHub Actions workflow without prompting}
         {--workflow-mode= : Workflow to add without prompting: check or optimize (default)}
+        {--dependabot : Create .github/dependabot.yml without prompting, for PRs that update your GitHub Actions}
         {--force : Recreate .glimpseignore from its template even when it exists; select a workflow with --workflow or --workflow-mode to also recreate it}';
 
     protected $description = 'Set up the current directory for glimpse: a starter .glimpseignore, the baseline, and optionally a CI workflow';
@@ -30,6 +31,14 @@ class InitCommand extends Command
      * the project root.
      */
     public const WORKFLOW_PATH = '.github/workflows/glimpse.yml';
+
+    /**
+     * Where the Dependabot configuration lives. GitHub reads both names, so
+     * a file with either one is kept.
+     */
+    public const DEPENDABOT_PATH = '.github/dependabot.yml';
+
+    private const DEPENDABOT_PATHS = [self::DEPENDABOT_PATH, '.github/dependabot.yaml'];
 
     /**
      * The starter .glimpseignore. One static template, no project-type
@@ -113,6 +122,10 @@ class InitCommand extends Command
     /**
      * Complete optimization workflow, also published in the automatic
      * optimization docs. init replaces main with the default branch.
+     *
+     * Both workflows are pinned to the commit of a published release. A build
+     * cannot contain its own commit, so this is always an earlier release.
+     * The release guard and the docs-drift workflow read the pins as text.
      */
     public const OPTIMIZE_TEMPLATE = <<<'YAML'
         name: Automatic image optimization by Glimpse
@@ -133,14 +146,29 @@ class InitCommand extends Command
         jobs:
           optimize-images:
             if: github.event_name == 'push'
-            uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@v1
+            uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0
             secrets:
               GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }} # Optional
 
           skip-image:
             if: github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, 'glimpse ')
-            uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@v1
+            uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0
         YAML;
+
+    /** The entry for a file that already has a list of updates. */
+    private const DEPENDABOT_ENTRY = <<<'YAML'
+          - package-ecosystem: github-actions
+            directory: /
+            schedule:
+              interval: weekly
+            groups:
+              # One PR for all Glimpse workflows.
+              glimpse:
+                patterns:
+                  - 'mathiasgrimm/glimpse-cli*'
+        YAML;
+
+    public const DEPENDABOT_TEMPLATE = "version: 2\nupdates:\n".self::DEPENDABOT_ENTRY."\n";
 
     /**
      * Whether this run wrote the workflow file (created or recreated),
@@ -154,6 +182,14 @@ class InitCommand extends Command
     /** The branch that the written optimize workflow lists. */
     private string $workflowBranch = 'main';
 
+    /** Whether Git could be started to read the default branch. */
+    private bool $gitStarted = true;
+
+    private bool $dependabotWritten = false;
+
+    /** What the next steps say about updates of the workflow. */
+    private ?string $updateStep = null;
+
     public function handle(): int
     {
         return $this->runGuarded(function () {
@@ -161,6 +197,8 @@ class InitCommand extends Command
             // so the flags must not carry over from an earlier in-process run.
             $this->workflowWritten = null;
             $this->workflowKept = false;
+            $this->dependabotWritten = false;
+            $this->updateStep = null;
 
             $mode = $this->requestedWorkflowMode();
             $root = Paths::root();
@@ -173,6 +211,8 @@ class InitCommand extends Command
             $exitCode = $this->setUpBaseline($root);
 
             $this->setUpWorkflow($root, $mode);
+
+            $this->setUpDependabot($root);
 
             // The empty-baseline warning and the seed hint key on what is
             // actually on disk after the run, not on what this run did: a
@@ -332,10 +372,73 @@ class InitCommand extends Command
             : 'Created '.self::WORKFLOW_PATH.'.');
 
         if ($mode === 'optimize' && $defaultBranch === null) {
-            $this->warn('Git has no record of the default branch of origin, so the workflow lists main. Change it there if yours has another name.');
+            $this->warn($this->gitStarted
+                ? 'Git has no record of the default branch of origin, so the workflow lists main. Change it there if yours has another name.'
+                : 'Git could not be started, so the default branch could not be determined. The workflow lists main. Change it there if yours has another name.');
+        }
+
+        if ($mode === 'optimize' && $this->hasOuterSpace($this->workflowBranch)) {
+            $this->warn('The name of the default branch starts or ends with a space character. The workflow will refuse it. Rename the branch.');
         }
 
         $this->workflowWritten = $mode;
+    }
+
+    /**
+     * Offer a Dependabot configuration that keeps the workflow up to date.
+     * An existing one is never changed, also not with --force, and never
+     * read: it can be a link to something that blocks, and only Dependabot
+     * knows what its content means.
+     */
+    private function setUpDependabot(string $root): void
+    {
+        $requested = (bool) $this->option('dependabot');
+
+        if ($this->workflowWritten === null && ! $requested) {
+            return;
+        }
+
+        $pinned = match ($this->workflowWritten) {
+            'optimize' => 'The workflow is pinned to a fixed version of Glimpse. ',
+            'check' => 'The actions in the workflow are pinned to fixed versions. ',
+            default => '',
+        };
+
+        foreach (self::DEPENDABOT_PATHS as $path) {
+            // A link counts too, even when its target does not exist.
+            if (! file_exists($root.'/'.$path) && ! is_link($root.'/'.$path)) {
+                continue;
+            }
+
+            $this->line($path.' already exists, kept.');
+            $this->updateStep = $pinned."To get PRs for new versions, {$path} needs an entry for github-actions. If it has none, add these lines under updates:\n".self::DEPENDABOT_ENTRY;
+
+            return;
+        }
+
+        if (! $requested && $this->input->isInteractive()) {
+            $this->line('Dependabot can keep the workflow up to date. It opens a PR for new versions.');
+            $answer = $this->confirm('Create '.self::DEPENDABOT_PATH.'?', true);
+
+            // EOF must not create the file, like for the workflow choice.
+            if ($this->input->isInteractive()) {
+                $requested = $answer;
+            }
+        }
+
+        if (! $requested) {
+            $this->updateStep = $pinned.'To get a PR for new versions, create '.self::DEPENDABOT_PATH.': glimpse init --dependabot';
+
+            return;
+        }
+
+        ScaffoldFile::write($root, self::DEPENDABOT_PATH, self::DEPENDABOT_TEMPLATE);
+        $this->info('Created '.self::DEPENDABOT_PATH.'.');
+        $this->dependabotWritten = true;
+        // A workflow from an earlier run may follow v1, and then gets no PRs for 1.x.
+        $this->updateStep = $this->workflowWritten === null
+            ? 'Dependabot checks your workflows once a week and opens PRs for actions that have an update.'
+            : $pinned.'Dependabot opens a PR for new versions.';
     }
 
     /**
@@ -354,14 +457,20 @@ class InitCommand extends Command
     private function defaultBranch(string $root): ?string
     {
         $prefix = 'refs/remotes/origin/';
+        $this->gitStarted = true;
 
         try {
             $process = new Process(['git', 'symbolic-ref', '--quiet', $prefix.'HEAD'], $root);
             $process->run();
         } catch (ProcessException) {
             // PHP may not be allowed to start a process.
+            $this->gitStarted = false;
+
             return null;
         }
+
+        // The exit codes for a command that is missing or cannot be executed.
+        $this->gitStarted = ! in_array($process->getExitCode(), [126, 127], true);
 
         $ref = rtrim($process->getOutput(), "\n");
 
@@ -385,6 +494,17 @@ class InitCommand extends Command
         return $pattern;
     }
 
+    /**
+     * Whether trim() in JavaScript changes this name: optimize-images.yml
+     * refuses such a branch. Git itself refuses the ASCII space characters.
+     */
+    private function hasOuterSpace(string $branch): bool
+    {
+        $space = '[\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]';
+
+        return preg_match("/\\A{$space}|{$space}\\z/u", $branch) === 1;
+    }
+
     private function printNextSteps(bool $baselineEmpty): void
     {
         $branch = OutputFormatter::escape($this->workflowBranch);
@@ -402,6 +522,18 @@ class InitCommand extends Command
             $steps[] = 'To accept current images unchanged and skip them until they change: glimpse analyze . --update-baseline';
         }
 
+        $files = [IgnoreFile::FILENAME, BaselineFile::FILENAME];
+
+        if ($this->workflowWritten !== null) {
+            $files[] = self::WORKFLOW_PATH;
+        }
+
+        if ($this->dependabotWritten) {
+            $files[] = self::DEPENDABOT_PATH;
+        }
+
+        $commit = 'Commit '.collect($files)->join(', ', count($files) === 2 ? ' and ' : ', and ').'.';
+
         if ($this->workflowWritten !== null) {
             $steps[] = 'Optional: set the GLIMPSE_TOKEN secret for higher rate limits: gh secret set GLIMPSE_TOKEN';
 
@@ -410,10 +542,15 @@ class InitCommand extends Command
                 $steps[] = 'Allow GitHub Actions to create pull requests. Generated PR checks require approval.';
                 $steps[] = 'Optimization uses quality 85, keeps formats and filenames, and may remove metadata. See https://glimpseimg.com/docs/cli/automatic-optimization';
             }
-            $steps[] = 'Commit '.IgnoreFile::FILENAME.', '.BaselineFile::FILENAME.', and '.self::WORKFLOW_PATH.'.';
-        } else {
-            $steps[] = 'Commit '.IgnoreFile::FILENAME.' and '.BaselineFile::FILENAME.'.';
+        }
 
+        if ($this->updateStep !== null) {
+            $steps[] = $this->updateStep;
+        }
+
+        $steps[] = $commit;
+
+        if ($this->workflowWritten === null) {
             $steps[] = $this->workflowKept
                 ? 'Review '.self::WORKFLOW_PATH.'; GLIMPSE_TOKEN is optional in both workflow modes.'
                 : 'Gate new images in CI: glimpse check .  (see https://glimpseimg.com/docs/cli/continuous-integration)';

@@ -2390,16 +2390,19 @@ test('the init template starts on a push to the listed branches and on a comment
         ->and(InitCommand::OPTIMIZE_TEMPLATE)->toContain("# List every branch whose images should be optimized.\n    branches: [main]\n");
 });
 
-test('this repository uses the workflow that init writes', function () {
-    expect(rtrim(file_get_contents(base_path(InitCommand::WORKFLOW_PATH))))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
+test('this repository uses the workflow that init writes, but at the major tag', function () {
+    $workflow = str_replace('@8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0', '@v1', InitCommand::OPTIMIZE_TEMPLATE, $pins);
+
+    expect($pins)->toBe(2)
+        ->and(file_get_contents(base_path(InitCommand::WORKFLOW_PATH)))->toBe($workflow."\n");
 });
 
-test('the init template calls the published reusable workflows without embedding their steps', function () {
-    preg_match_all('~uses: mathiasgrimm/glimpse-cli/(\.github/workflows/[^@]+)@([^\s]+)~', InitCommand::OPTIMIZE_TEMPLATE, $matches, PREG_SET_ORDER);
+test('the init template calls the reusable workflows at the commit of a release without embedding their steps', function () {
+    preg_match_all('~uses: mathiasgrimm/glimpse-cli/(\.github/workflows/[^@]+)@(.+)~', InitCommand::OPTIMIZE_TEMPLATE, $matches, PREG_SET_ORDER);
     expect($matches)->toHaveCount(2);
     foreach ($matches as $match) {
         expect(file_get_contents(base_path($match[1])))->toContain('workflow_call:')
-            ->and($match[2])->toBe('v1');
+            ->and($match[2])->toBe('8046c43d5a0c9394488467db4ce79be7be474283 # v1.9.0');
     }
     expect(InitCommand::OPTIMIZE_TEMPLATE)->not->toContain('runs-on:', 'steps:', 'script:', 'run:');
 });
