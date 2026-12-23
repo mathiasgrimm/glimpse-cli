@@ -67,6 +67,13 @@ The workflow restores the original and updates the same PR. You need
 repository write access. See [automatic optimization](https://glimpseimg.com/docs/cli/automatic-optimization)
 for setup and details.
 
+## Keep the workflows up to date
+
+`glimpse init` pins the optimization workflow to the exact commit of a release. The version is in the comment behind it. There are two ways to get new versions:
+
+- **Dependabot (recommended).** It opens a PR when there is a new version. You review it and decide when to merge. `glimpse init` offers to create `.github/dependabot.yml`. To create it later, run `glimpse init --dependabot`. An existing file is never changed.
+- **`@v1`.** In `.github/workflows/glimpse.yml`, replace everything after `@` with `v1` in both `uses` lines. You then get every new 1.x version automatically, without a review.
+
 ## Documentation
 
 The full documentation lives at **[glimpseimg.com/docs/cli](https://glimpseimg.com/docs/cli)**:
@@ -122,6 +129,10 @@ make update-major-tag VERSION=vX.Y.Z ROLLBACK=1
 ```
 
 For a prerelease, use a version such as `vX.Y.Z-rc.1` (`alpha`, `beta` or `rc`). `self-update` and the major tag ignore prereleases.
+
+`glimpse init` pins the workflows to a release. A build cannot contain its own commit, so the pin always names an earlier release. After each stable release, raise it with a PR: change both pins in `OPTIMIZE_TEMPLATE` in `app/Commands/InitCommand.php`, and the pin in `tests/Feature/OptimizeWorkflowTest.php`.
+
+`make release` stops when the two pins differ, when they have no `# vX.Y.Z` comment, or when they are not the commit of that tag on GitHub. When a newer stable release exists, it prints a warning and goes on.
 
 Repository rules protect `main` and the version tags.
 

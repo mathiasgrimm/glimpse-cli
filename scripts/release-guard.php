@@ -36,7 +36,7 @@ match ($argv[1] ?? '') {
 function checkRelease(string $version): void
 {
     // Read from origin itself: a tracking branch can be out of date.
-    $refs = remoteRefs(['refs/heads/main', "refs/tags/$version"]);
+    $refs = remoteRefs(['refs/heads/main', 'refs/tags/v*']);
 
     if (trim(output(['git', 'rev-parse', '--verify', 'HEAD'], 'Could not read HEAD')) !== $refs['refs/heads/main']) {
         refuse('HEAD is not the commit of main on origin; pull or push first.');
@@ -48,6 +48,66 @@ function checkRelease(string $version): void
 
     if (output(['git', 'for-each-ref', "refs/tags/$version"], 'Could not read the local tags') !== '') {
         refuse("The tag $version already exists locally.");
+    }
+
+    checkPins($refs);
+}
+
+/**
+ * The workflow that init writes calls the reusable workflows at the commit of
+ * a stable release that exists on origin.
+ *
+ * @param  array<string, string>  $refs  main and all version tags of origin
+ */
+function checkPins(array $refs): void
+{
+    global $stable;
+
+    $file = 'app/Commands/InitCommand.php';
+    $code = @file_get_contents(dirname(__DIR__).'/'.$file);
+
+    if ($code === false) {
+        refuse("Could not read $file.");
+    }
+
+    preg_match_all('~uses: mathiasgrimm/glimpse-cli/[^@\s]+(.*)$~m', $code, $matches);
+    $pins = array_unique($matches[1]);
+
+    if (count($matches[1]) < 2) {
+        refuse("Could not find both workflow pins in $file.");
+    }
+
+    if (count($pins) !== 1) {
+        refuse("The workflow pins in $file are not the same.");
+    }
+
+    if (preg_match("/\A@([0-9a-f]{40}) # ($stable)\z/", $pins[0], $match) !== 1) {
+        refuse("The workflow pins in $file must be a full commit with its version, such as @<commit> # vX.Y.Z.");
+    }
+
+    [, $commit, $pinned] = $match;
+    $tagged = $refs["refs/tags/$pinned^{}"] ?? $refs["refs/tags/$pinned"] ?? null;
+
+    if ($tagged === null) {
+        refuse("The workflow pins in $file name $pinned, which does not exist on origin.");
+    }
+
+    if ($tagged !== $commit) {
+        refuse("The workflow pins in $file are not the commit of $pinned on origin ($tagged).");
+    }
+
+    $newest = $pinned;
+
+    foreach (array_keys($refs) as $ref) {
+        $tag = substr($ref, strlen('refs/tags/'));
+
+        if (preg_match("/\A$stable\z/", $tag) === 1 && version_compare(substr($tag, 1), substr($newest, 1), '>')) {
+            $newest = $tag;
+        }
+    }
+
+    if ($newest !== $pinned) {
+        fwrite(STDERR, "Warning: init pins the workflows to $pinned, but $newest is released. Raise the pins in $file with a PR.\n");
     }
 }
 

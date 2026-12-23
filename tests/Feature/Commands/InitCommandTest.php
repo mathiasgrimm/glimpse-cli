@@ -20,6 +20,8 @@ const INIT_WORKFLOW_QUESTION = 'Which GitHub Actions workflow would you like?';
 
 const INIT_WORKFLOW_CHOICES = ['Check and optimize', 'Check only', 'No workflow'];
 
+const INIT_DEPENDABOT_QUESTION = 'Create .github/dependabot.yml?';
+
 const INIT_EMPTY_BASELINE_WARNING = 'The baseline is empty. After the next push to main, automatic optimization will process all images reported by check and open a PR.';
 
 function ignorePath(): string
@@ -29,9 +31,18 @@ function ignorePath(): string
 
 const INIT_ASSUMED_BRANCH = 'Git has no record of the default branch of origin, so the workflow lists main. Change it there if yours has another name.';
 
+const INIT_GIT_NOT_STARTED = 'Git could not be started, so the default branch could not be determined. The workflow lists main. Change it there if yours has another name.';
+
+const INIT_REFUSED_BRANCH = 'The name of the default branch starts or ends with a space character. The workflow will refuse it. Rename the branch.';
+
 function workflowPath(): string
 {
     return workspace().'/'.InitCommand::WORKFLOW_PATH;
+}
+
+function dependabotPath(): string
+{
+    return workspace().'/'.InitCommand::DEPENDABOT_PATH;
 }
 
 /**
@@ -291,6 +302,7 @@ describe('workflow scaffolding', function () {
         $this->artisan('init')
             ->expectsConfirmation(INIT_SEED_QUESTION)
             ->expectsChoice(INIT_WORKFLOW_QUESTION, 'Check and optimize', INIT_WORKFLOW_CHOICES)
+            ->expectsConfirmation(INIT_DEPENDABOT_QUESTION)
             ->expectsOutputToContain('Created '.InitCommand::WORKFLOW_PATH.'.')
             ->assertExitCode(0);
 
@@ -334,6 +346,7 @@ describe('workflow scaffolding', function () {
         $this->artisan('init')
             ->expectsConfirmation(INIT_SEED_QUESTION)
             ->expectsChoice(INIT_WORKFLOW_QUESTION, 'Check and optimize', INIT_WORKFLOW_CHOICES)
+            ->expectsConfirmation(INIT_DEPENDABOT_QUESTION)
             ->assertExitCode(0);
 
         expect((string) file_get_contents(workflowPath()))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
@@ -478,6 +491,7 @@ describe('workflow scaffolding', function () {
 
         $this->artisan('init', ['--workflow' => true])
             ->expectsConfirmation(INIT_SEED_QUESTION, 'yes')
+            ->expectsConfirmation(INIT_DEPENDABOT_QUESTION)
             ->assertExitCode(0);
 
         expect((string) file_get_contents(workflowPath()))->toBe(InitCommand::OPTIMIZE_TEMPLATE)
@@ -611,7 +625,8 @@ describe('the branch of the optimize workflow', function () {
         $arrange(fn (string ...$arguments) => (new Process(['git', ...$arguments], workspace()))->mustRun());
 
         expect(Artisan::call('init', ['--workflow' => true, '--no-interaction' => true]))->toBe(0)
-            ->and(Artisan::output())->toContain('The workflow runs on pushes to main.', INIT_ASSUMED_BRANCH)
+            ->and($output = Artisan::output())->toContain('The workflow runs on pushes to main.', INIT_ASSUMED_BRANCH)
+            ->and($output)->not->toContain(INIT_GIT_NOT_STARTED)
             ->and((string) file_get_contents(workflowPath()))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
     })->with([
         'no record of it' => [fn (Closure $git) => $git('remote', 'set-head', 'origin', '--delete')],
@@ -636,13 +651,42 @@ describe('the branch of the optimize workflow', function () {
         $process->run();
 
         expect($process->getExitCode())->toBe(0, $process->getOutput().$process->getErrorOutput())
-            ->and($process->getOutput())->toContain('The workflow runs on pushes to main.', INIT_ASSUMED_BRANCH)
+            ->and($process->getOutput())->toContain('The workflow runs on pushes to main.', INIT_GIT_NOT_STARTED)
+            ->and($process->getOutput())->not->toContain(INIT_ASSUMED_BRANCH)
             ->and($process->getErrorOutput())->toBe('')
             ->and((string) file_get_contents(workflowPath()))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
     })->with([
         'not installed' => [[], ['PATH' => '/nowhere']],
         'PHP may not start it' => [['-d', 'disable_functions=proc_open'], []],
     ]);
+
+    test('is announced as refused exactly when the workflow refuses it', function (string $branch) {
+        cloneWorkspace($branch);
+        chdirWorkspace();
+
+        // The comparison that optimize-images.yml makes.
+        $node = new Process(['node', '-e', 'process.exit(process.env.BASE === process.env.BASE.trim() ? 0 : 1)'], env: ['BASE' => $branch]);
+        $refused = $node->run() !== 0;
+
+        expect(Artisan::call('init', ['--workflow' => true, '--no-interaction' => true]))->toBe(0)
+            ->and(str_contains(Artisan::output(), INIT_REFUSED_BRANCH))->toBe($refused);
+    })->with(function () {
+        // Space characters for JavaScript, and three that only look like it.
+        foreach ([0xA0, 0x1680, ...range(0x2000, 0x200A), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF, 0x85, 0x180E, 0x200B] as $code) {
+            yield sprintf('U+%04X at the end', $code) => ['trunk'.mb_chr($code)];
+        }
+        yield 'at the start' => ["\u{A0}trunk"];
+        yield 'in the middle' => ["tr\u{A0}unk"];
+        yield 'none' => ['trunk'];
+    });
+
+    test('is not called refused by the check-only workflow', function () {
+        cloneWorkspace("trunk\u{A0}");
+        chdirWorkspace();
+
+        expect(Artisan::call('init', ['--workflow-mode' => 'check', '--no-interaction' => true]))->toBe(0)
+            ->and(Artisan::output())->not->toContain(INIT_REFUSED_BRANCH);
+    });
 
     test('is named in the prompt, and the check-only workflow stays as it is', function (string $branch) {
         cloneWorkspace($branch);
@@ -652,11 +696,168 @@ describe('the branch of the optimize workflow', function () {
             ->expectsConfirmation(INIT_SEED_QUESTION)
             ->expectsOutputToContain("Check and optimize: after a push to {$branch}, open an optimization PR.")
             ->expectsChoice(INIT_WORKFLOW_QUESTION, 'Check only', INIT_WORKFLOW_CHOICES)
+            ->expectsConfirmation(INIT_DEPENDABOT_QUESTION)
             ->doesntExpectOutputToContain('The workflow runs on pushes to')
             ->assertExitCode(0);
 
         expect((string) file_get_contents(workflowPath()))->toBe(InitCommand::WORKFLOW_TEMPLATE);
     })->with(['trunk', 'release<info>v2</info>']);
+});
+
+describe('dependabot', function () {
+    beforeEach(function () {
+        Http::fake();
+    });
+
+    // Exactly the documented file, so that both pins move in one PR.
+    $template = <<<'YAML'
+        version: 2
+        updates:
+          - package-ecosystem: github-actions
+            directory: /
+            schedule:
+              interval: weekly
+            groups:
+              # One PR for all Glimpse workflows.
+              glimpse:
+                patterns:
+                  - 'mathiasgrimm/glimpse-cli*'
+
+        YAML;
+    $entry = substr($template, strpos($template, '  - package'), -1);
+
+    $pinned = [
+        'optimize' => 'The workflow is pinned to a fixed version of Glimpse.',
+        'check' => 'The actions in the workflow are pinned to fixed versions.',
+    ];
+
+    test('the question creates the file by default, in both workflow modes', function (string $mode) use ($template, $pinned) {
+        chdirWorkspace();
+
+        $process = new Process([PHP_BINARY, base_path('glimpse'), 'init', '--no-ansi', '--workflow-mode='.$mode], workspace());
+        $process->setInput("no\n\n");
+        $process->mustRun();
+
+        expect($process->getOutput())->toContain(
+            'Dependabot can keep the workflow up to date. It opens a PR for new versions.',
+            INIT_DEPENDABOT_QUESTION.' (yes/no) [yes]',
+            'Created .github/dependabot.yml.',
+            $pinned[$mode].' Dependabot opens a PR for new versions.',
+            'Commit .glimpseignore, .glimpse-baseline.json, .github/workflows/glimpse.yml, and .github/dependabot.yml.',
+        )
+            ->and($process->getOutput())->not->toContain('--dependabot')
+            ->and(file_get_contents(dependabotPath()))->toBe($template);
+    })->with(['optimize', 'check']);
+
+    test('without a yes nothing is created and the next steps name the option', function (string $input, bool $asks, string ...$options) use ($pinned) {
+        chdirWorkspace();
+
+        $process = new Process([PHP_BINARY, base_path('glimpse'), 'init', '--no-ansi', '--workflow', ...$options], workspace());
+        $process->setInput($input);
+        $process->mustRun();
+
+        expect($process->getOutput())->toContain(
+            $pinned['optimize'].' To get a PR for new versions, create .github/dependabot.yml: glimpse init --dependabot',
+            'Commit .glimpseignore, .glimpse-baseline.json, and .github/workflows/glimpse.yml.',
+        )
+            ->and(str_contains($process->getOutput(), INIT_DEPENDABOT_QUESTION))->toBe($asks)
+            ->and(file_exists(workflowPath()))->toBeTrue()
+            ->and(file_exists(dependabotPath()))->toBeFalse();
+    })->with([
+        'no' => ["no\nno\n", true],
+        'end of input' => ["no\n", true],
+        'end of input at the first question' => ['', false],
+        'non-interactive' => ['', false, '--no-interaction'],
+    ]);
+
+    test('--dependabot creates the file without a question', function (array $options) use ($template) {
+        chdirWorkspace();
+
+        $this->artisan('init', ['--dependabot' => true] + $options)
+            ->expectsConfirmation(INIT_SEED_QUESTION)
+            ->expectsOutputToContain('Created .github/dependabot.yml.')
+            ->assertExitCode(0);
+
+        expect(file_get_contents(dependabotPath()))->toBe($template);
+    })->with([
+        'with a workflow' => [['--workflow' => true]],
+        'without a workflow' => [[]],
+    ]);
+
+    test('--dependabot works non-interactively next to a workflow that is kept', function () use ($template) {
+        chdirWorkspace();
+        $workflow = writeWorkflow();
+
+        expect(Artisan::call('init', ['--dependabot' => true, '--no-interaction' => true]))->toBe(0)
+            ->and($output = Artisan::output())->toContain('. Dependabot opens a PR for new versions.', 'Commit .glimpseignore, .glimpse-baseline.json, and .github/dependabot.yml.')
+            ->and($output)->not->toContain('pinned')
+            ->and(file_get_contents(workflowPath()))->toBe($workflow)
+            ->and(file_get_contents(dependabotPath()))->toBe($template);
+    });
+
+    test('without a new workflow and without the option there is no question and no hint', function () {
+        chdirWorkspace();
+        writeWorkflow();
+
+        $this->artisan('init')
+            ->expectsConfirmation(INIT_SEED_QUESTION)
+            ->doesntExpectOutputToContain('ependabot')
+            ->assertExitCode(0);
+
+        expect(file_exists(dependabotPath()))->toBeFalse();
+    });
+
+    test('an existing file is never changed', function (string $name, string $content, array $options) use ($entry, $pinned) {
+        chdirWorkspace();
+        writeWorkflow();
+        $path = workspace().'/.github/'.$name;
+        file_put_contents($path, $content);
+
+        // No question about Dependabot is expected.
+        $this->artisan('init', ['--workflow' => true, '--force' => true] + $options)
+            ->expectsConfirmation(INIT_SEED_QUESTION)
+            ->expectsOutputToContain(".github/{$name} already exists, kept.")
+            ->assertExitCode(0);
+
+        expect(file_get_contents($path))->toBe($content)
+            ->and(glob(workspace().'/.github/dependabot*'))->toBe([$path]);
+
+        Artisan::call('init', ['--workflow' => true, '--force' => true, '--no-interaction' => true] + $options);
+        $output = Artisan::output();
+        $complete = str_contains($content, 'github-actions');
+
+        expect(file_get_contents($path))->toBe($content)
+            ->and(str_contains($output, $pinned['optimize'].' Dependabot opens a PR for new versions.'))->toBe($complete)
+            ->and(str_contains($output, $pinned['optimize']." To get a PR for new versions, add these lines under updates in .github/{$name}:\n{$entry}\n"))->toBe(! $complete)
+            ->and($output)->toContain('Commit .glimpseignore, .glimpse-baseline.json, and .github/workflows/glimpse.yml.');
+    })->with(['dependabot.yml', 'dependabot.yaml'])->with([
+        'other updates' => ["version: 2\nupdates:\n  - package-ecosystem: composer\n"],
+        'actions' => ["version: 2\nupdates:\n  - package-ecosystem: github-actions\n"],
+    ])->with([
+        '--force' => [[]],
+        '--force and --dependabot' => [['--dependabot' => true]],
+    ]);
+
+    test('a link without a target counts as an existing file', function () {
+        chdirWorkspace();
+        mkdir(workspace().'/.github');
+        symlink('nowhere.yml', dependabotPath());
+
+        expect(Artisan::call('init', ['--dependabot' => true, '--no-interaction' => true]))->toBe(0)
+            ->and(Artisan::output())->toContain('.github/dependabot.yml already exists, kept.')
+            ->and(file_exists(workspace().'/.github/nowhere.yml'))->toBeFalse();
+    });
+
+    test('the state does not leak between runs in the same process', function () {
+        chdirWorkspace();
+        Artisan::call('init', ['--dependabot' => true, '--no-interaction' => true]);
+        Artisan::output();
+
+        chdirWorkspace(workspace().'/fresh');
+        Artisan::call('init', ['--no-interaction' => true]);
+
+        expect(Artisan::output())->not->toContain('ependabot');
+    });
 });
 
 describe('empty baseline warning', function () {
@@ -806,6 +1007,7 @@ describe('workflow modes', function () {
         $this->artisan('init')
             ->expectsConfirmation(INIT_SEED_QUESTION)
             ->expectsChoice(INIT_WORKFLOW_QUESTION, 'Check only', INIT_WORKFLOW_CHOICES)
+            ->expectsConfirmation(INIT_DEPENDABOT_QUESTION)
             ->expectsOutputToContain('The baseline is empty. The check-only workflow will fail on images above the threshold.')
             ->assertExitCode(0);
         expect(file_get_contents(workflowPath()))->toBe(InitCommand::WORKFLOW_TEMPLATE);
