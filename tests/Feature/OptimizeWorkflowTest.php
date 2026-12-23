@@ -235,6 +235,9 @@ final class OptimizeRun
     /** @var array<string, bool|string> The inputs of the caller. */
     public array $inputs = ['quality' => '', 'threshold' => '', 'comments' => true];
 
+    /** @var array<int, array{state: string, body: ?string}> The reviews of people on GitHub, by ID. */
+    public array $approvals = [];
+
     /** @var list<array{state: string, commit: string, body: string, comments: list<array{path: string, body: string}>}> The reviews of the bot on GitHub. */
     public array $reviews = [];
 
@@ -317,6 +320,23 @@ final class OptimizeRun
                 break;
             }
         }
+    } elseif ($call === 'repos/owner/repo/pulls/7/reviews?per_page=100') {
+        // One on each page.
+        foreach ($run['approvals'] as $id => $review) {
+            echo json_encode([$review + ['id' => $id]]);
+            if (! isset($paginate)) {
+                break;
+            }
+        }
+    } elseif ($call === 'repos/owner/repo/pulls/7/files?per_page=100') {
+        foreach (array_filter(explode("\0", $git('diff', '--name-only', '-z', 'main...automation/glimpse-main'))) as $file) {
+            echo json_encode([['filename' => $file, 'sha' => $git('rev-parse', 'automation/glimpse-main:'.$file)]]);
+            if (! isset($paginate)) {
+                break;
+            }
+        }
+    } elseif (preg_match('~^repos/owner/repo/pulls/7/reviews/(\d+)/dismissals$~', $call, $match) && $method === 'PUT' && $fields['event'] === 'DISMISS') {
+        file_put_contents($run['dismissed'], $match[1]."\n", FILE_APPEND);
     } elseif ($call === 'graphql') {
         if ([$fields['owner'], $fields['name']] !== ['owner', 'repo']) {
             exit(1);
@@ -786,6 +806,8 @@ final class OptimizeRun
                 'body' => $temp.'/new-body',
                 'reviews' => $temp.'/reviews',
                 'botReviews' => $this->reviews,
+                'approvals' => $this->approvals,
+                'dismissed' => $temp.'/dismissed',
                 'copied' => $this->copied,
                 'scores' => $this->scores,
             ], JSON_THROW_ON_ERROR));
@@ -811,6 +833,12 @@ final class OptimizeRun
             if (is_file($temp.'/replies')) {
                 array_push($this->replies, ...array_map(fn (string $line): array => json_decode($line, true), file($temp.'/replies')));
                 unlink($temp.'/replies');
+            }
+            if (is_file($temp.'/dismissed')) {
+                foreach (file($temp.'/dismissed') as $id) {
+                    $this->approvals[(int) $id]['state'] = 'DISMISSED';
+                }
+                unlink($temp.'/dismissed');
             }
             if (is_file($temp.'/reviews')) {
                 $this->reviews = json_decode(file_get_contents($temp.'/reviews'), true);
@@ -1111,7 +1139,7 @@ test('the reusable workflows give tokens only to the steps that need them', func
             'Verify that the PR branch did not move' => ['github.token'],
             'peter-evans/create-pull-request' => ['secrets.GITHUB_TOKEN'],
         ],
-        'link' => ['Link to Glimpse Compare' => ['github.token'], 'Comment the scores on the images' => ['github.token']],
+        'link' => ['Dismiss approvals of other images' => ['github.token'], 'Link to Glimpse Compare' => ['github.token'], 'Comment the scores on the images' => ['github.token']],
     ]],
     ['skip-image.yml', [
         'check' => [
@@ -1175,7 +1203,7 @@ test('the reusable workflows run their steps in a safe order and never past a fa
         'Verify and apply the images' => "needs.process.outputs.changed == 'true'",
         'Verify and apply the baseline' => "needs.process.outputs.changed == 'true'",
     ]],
-    ['optimize-images.yml', 'link', ['Link to Glimpse Compare', 'Comment the scores on the images'], ['Comment the scores on the images' => 'inputs.comments']],
+    ['optimize-images.yml', 'link', ['Dismiss approvals of other images', 'Link to Glimpse Compare', 'Comment the scores on the images'], ['Comment the scores on the images' => 'inputs.comments']],
     ['skip-image.yml', 'check', [
         'Check that the commenter can write',
         'shivammathur/setup-php',
@@ -1584,6 +1612,59 @@ test('an image that Git changes on its way into a commit has no scores', functio
         ->and($run->pulls[0]['body'])->toContain('| <code>images/photo.png</code> | - | - |')
         ->and($run->pulls[0]['body'])->not->toContain('glimpse-scores');
 })->with(['an honest report' => null, 'a forged report' => 'unscored']);
+
+/** What Glimpse Compare puts into an approval of these images. */
+function approvalOf(OptimizeRun $run, array $images): string
+{
+    sort($images);
+    $lines = array_map(fn (string $image): string => blobOf($run, PR_BRANCH.':'.$image).' '.$image."\n", $images);
+
+    return "Approved in Glimpse Compare.\n\n<!-- glimpse-approved: v1 ".hash('sha256', implode('', $lines)).' -->';
+}
+
+test('an approval of other images is dismissed', function () {
+    $run = optimizeRun();
+    $odd = "images/ü \\\"(1)\n.png";
+    $run->commit([$odd => wasteful(Images::png())]);
+    $run->images[$odd] = Images::png();
+    $run->run();
+    $approval = approvalOf($run, ['images/photo.png', $odd]);
+    $run->approvals = [
+        10 => ['state' => 'APPROVED', 'body' => $approval],
+        11 => ['state' => 'APPROVED', 'body' => null],
+        12 => ['state' => 'APPROVED', 'body' => str_replace('v1 ', 'v1 0', $approval)],
+        13 => ['state' => 'CHANGES_REQUESTED', 'body' => $approval],
+        14 => ['state' => 'APPROVED', 'body' => $approval],
+    ];
+    $states = fn (): array => array_column($run->approvals, 'state');
+    $before = $states();
+    $run->link();
+
+    expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
+        ->and($states())->toBe($before);
+
+    // The same images on another commit are still what people saw.
+    $run->commit(['README.md' => 'Something else']);
+    $run->run()->link();
+    expect($states())->toBe($before);
+
+    $run->commit(['README.md' => 'Something new']);
+    $run->images[$odd] = Images::png()."\0";
+    $run->run()->link();
+    expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
+        ->and($states())->toBe(['DISMISSED', 'APPROVED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
+});
+
+test('the run fails when an outdated approval stays', function (string $fails) {
+    $run = optimizeRun();
+    $run->run();
+    $run->approvals = [10 => ['state' => 'APPROVED', 'body' => '<!-- glimpse-approved: v1 '.str_repeat('a', 64).' -->']];
+    $run->ghFails = $fails;
+    $run->link();
+
+    expect($run->results['link'])->toBe('failure')
+        ->and($run->approvals[10]['state'])->toBe('APPROVED');
+})->with(['pulls/7/reviews', 'pulls/7/files', 'dismissals']);
 
 test('each image gets one comment with its scores, all in one review', function () {
     $run = optimizeRun();
@@ -3095,8 +3176,16 @@ test('a list that cannot be read is refused, not taken as one image', function (
 })->with([
     'another version' => 'glimpse skip 2 images <!-- glimpse-skip: v2 abcd -->',
     'other letters' => 'glimpse skip 2 images <!-- GLIMPSE-SKIP: v1 abcd -->',
-    'two lists' => 'glimpse skip <!-- glimpse-skip: v1 H4sIAAAAAAAAA4uOBQApu0wNAgAAAA== --> <!-- glimpse-skip: v1 H4sIAAAAAAAAA4uOBQApu0wNAgAAAA== -->',
 ]);
+
+test('two valid lists in one comment are refused', function () {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $lists = array_map(fn (string $image): string => skipList($run, [$image])['github.event.comment.body'], ['images/a.png', 'images/b.png']);
+    $run->skip('images/a.png', ['github.event.comment.body' => implode("\n", $lists)]);
+
+    expectRefusal($run, 'check', $head, 'Not skipped: the list of images in this comment is not valid');
+});
 
 test('a list that is too long for the next job is refused', function () {
     // Names that hardly compress, just short enough for the comment itself.

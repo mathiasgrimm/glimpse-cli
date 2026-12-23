@@ -542,6 +542,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # An approval from Glimpse Compare names the images that somebody saw. On
+      # GitHub it stays valid when a run replaces them. An error here makes the
+      # run fail, because then somebody has to look.
+      - name: Dismiss approvals of other images
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ needs.publish.outputs.pull }}
+        run: |
+          pull="repos/$GITHUB_REPOSITORY/pulls/$PULL"
+          gh api --paginate "$pull/reviews?per_page=100" |
+            jq -r '.[] | select(.state == "APPROVED") | "\(.id) \(.body // "" | capture("<!-- glimpse-approved: v1 (?<images>[0-9a-f]{64}) -->").images)"' > "$RUNNER_TEMP/approvals"
+          if [[ ! -s "$RUNNER_TEMP/approvals" ]]; then
+            exit 0
+          fi
+          # The page builds the same text from the same list.
+          images=$(gh api --paginate "$pull/files?per_page=100" |
+            jq -j '.[] | select(.filename != ".glimpse-baseline.json") | "\(.sha) \(.filename)\n"' | sha256sum | cut -d ' ' -f 1)
+          while read -r id approved; do
+            if [[ "$approved" != "$images" ]]; then
+              gh api --method PUT "$pull/reviews/$id/dismissals" -f event=DISMISS -f message='The images changed after this approval. Look at the new ones in Glimpse Compare.' > /dev/null
+            fi
+          done < "$RUNNER_TEMP/approvals"
+
       - name: Link to Glimpse Compare
         shell: bash
         env:
