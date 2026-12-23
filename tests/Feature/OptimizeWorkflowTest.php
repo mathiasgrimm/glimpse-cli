@@ -275,7 +275,7 @@ final class OptimizeRun
     // The first word of a GraphQL call that is not about a branch.
     preg_match('/^(?:mutation|query)\(.*?\) \{ (\w+)(?=.*(reviews)?)/', $fields['query'] ?? '', $operation);
     $operation = str_contains($fields['query'] ?? '', 'reviews(') ? 'reviews' : ($operation[1] ?? '');
-    if (count($words) !== 1 || ($run['ghFails'] !== '' && $operation !== '' && str_contains($operation.' '.($fields['path'] ?? ''), $run['ghFails'])) || ($run['ghFails'] !== '' && str_contains(($method ?? 'GET').' '.$call, $run['ghFails']))) {
+    if (count($words) !== 1 || ($run['ghFails'] !== '' && $operation !== '' && str_contains($operation.' '.($fields['path'] ?? ''), $run['ghFails'])) || ($run['ghFails'] !== '' && str_contains(($method ?? 'GET').' '.$call.' ', $run['ghFails']))) {
         fwrite(STDERR, "gh: Server Error (HTTP 500)\n");
         exit(1);
     }
@@ -337,7 +337,7 @@ final class OptimizeRun
                 break;
             }
         }
-    } elseif (preg_match('~^repos/owner/repo/pulls/7/reviews/(\d+)/dismissals$~', $call, $match) && $method === 'PUT' && $fields['event'] === 'DISMISS' && $fields['message'] !== '') {
+    } elseif (preg_match('~^repos/owner/repo/pulls/7/reviews/(\d+)/dismissals$~', $call, $match) && $method === 'PUT' && $fields['event'] === 'DISMISS' && ($fields['message'] ?? '') !== '') {
         file_put_contents($run['dismissed'], $match[1]."\n", FILE_APPEND);
     } elseif ($call === 'graphql') {
         if ([$fields['owner'], $fields['name']] !== ['owner', 'repo']) {
@@ -1621,7 +1621,7 @@ function approvalOf(OptimizeRun $run, array $images): string
     rsort($images);
     $lines = array_map(fn (string $image): string => blobOf($run, PR_BRANCH.':'.$image).' '.$image."\n", $images);
 
-    return "Approved 2 images in Glimpse Compare.\n\n<!-- glimpse-approved: v1 ".hash('sha256', implode('', $lines)).' -->';
+    return "Approved 2 images in Glimpse Compare, and put 1 original back.\n\n<!-- glimpse-approved: v1 ".hash('sha256', implode('', $lines)).' -->';
 }
 
 test('an approval of other images is dismissed', function () {
@@ -1681,7 +1681,7 @@ test('the run fails when an outdated approval stays', function (string $fails) {
 
     expect($run->results['link'])->toBe('failure')
         ->and($run->approvals[10]['state'])->toBe('APPROVED');
-})->with(['pulls/7/reviews', 'pulls/7/files', 'dismissals']);
+})->with(['pulls/7/reviews', 'pulls/7/files', 'GET repos/owner/repo/pulls/7 ', 'dismissals']);
 
 test('each image gets one comment with its scores, all in one review', function () {
     $run = optimizeRun();

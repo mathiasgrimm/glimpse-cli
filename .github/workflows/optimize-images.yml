@@ -562,12 +562,13 @@ jobs:
           # long list short, and then nobody knows whether the rest is the same.
           gh api --paginate "$pull/files?per_page=100" | jq -s 'add // []' > "$RUNNER_TEMP/files"
           images=$(jq -j '.[] | select(.filename != ".glimpse-baseline.json") | "\(.sha) \(.filename)\n"' "$RUNNER_TEMP/files" | sha256sum | cut -d ' ' -f 1)
-          if [[ $(gh api "$pull" | jq .changed_files) != $(jq length "$RUNNER_TEMP/files") ]]; then
+          changed=$(gh api "$pull" | jq -e '.changed_files | numbers')
+          if [[ "$changed" != $(jq length "$RUNNER_TEMP/files") ]]; then
             images=unknown
           fi
           while read -r id approved; do
             if [[ "$approved" != "$images" ]]; then
-              gh api --method PUT "$pull/reviews/$id/dismissals" -f event=DISMISS -f message='The images changed after this approval. Look at the new ones in Glimpse Compare.' > /dev/null
+              gh api --method PUT "$pull/reviews/$id/dismissals" -f event=DISMISS -f message='The images changed after this approval, or there are too many files to be sure. Look at them again in Glimpse Compare.' > /dev/null
             fi
           done < "$RUNNER_TEMP/approvals"
 
