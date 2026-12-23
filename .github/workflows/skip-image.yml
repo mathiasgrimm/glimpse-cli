@@ -2,7 +2,7 @@
 # original. Glimpse Compare comments `glimpse skip 3 images` with a hidden list:
 # <!-- glimpse-skip: v1 BASE64(GZIP(JSON)) -->, with rows of the path and the Git
 # blobs of the original and of the optimized image. Then all of them are restored
-# in one commit, or none. The reply names that commit in a hidden line.
+# in one commit, or none. The reply names a commit that has them all.
 name: Skip an image
 
 on:
@@ -73,11 +73,16 @@ jobs:
           entry() {
             git --literal-pathspecs ls-tree --format='%(objectmode) %(objectname)' "$1" -- "$2"
           }
-          # Rows of the path, the original and the optimized image. The value of
-          # the output has to fit into one environment variable, so 500 at most.
+          # Rows of the path, the original and the optimized image.
           rows="$RUNNER_TEMP/rows.json"
-          list=$(jq -rn 'env.BODY | capture("<!-- glimpse-skip: v1 (?<list>[A-Za-z0-9+/=]+) -->").list')
-          if [[ "$BODY" != *'<!-- glimpse-skip:'* ]]; then
+          list=$(jq -rn '[env.BODY | scan("<!-- glimpse-skip: v1 ([A-Za-z0-9+/=]+) -->")[]] | if length == 1 then .[0] else "" end')
+          shopt -s nocasematch
+          single=no
+          if [[ "$BODY" == 'glimpse skip' ]]; then
+            single=yes
+          fi
+          shopt -u nocasematch
+          if [[ "$single" == yes ]]; then
             jq -n '[[env.IMAGE, null, null]]' > "$rows"
           elif base64 -d <<< "$list" | gzip -dc | head -c 1000000 | jq -s '
             def row: type == "array" and length == 3 and (.[0] | type == "string" and (contains("\u0000") | not)) and all(.[1:][]; type == "string" and test("^[0-9a-f]{40}\\z"));
@@ -127,7 +132,7 @@ jobs:
           printf '%s\n' "${blobs[@]}" | sort -u | git fetch --quiet --no-tags --no-write-fetch-head --filter=blob:none --stdin origin
           # A single comment names the commit that the reviewer saw. One that is
           # gone counts as another image, which the next job refuses.
-          if [[ -z "${reviewed[0]}" ]] && git fetch --quiet --depth=1 --filter=blob:none origin "$REVIEWED"; then
+          if [[ "$single" == yes ]] && git fetch --quiet --depth=1 --filter=blob:none origin "$REVIEWED"; then
             seen=$(entry "$REVIEWED" "$IMAGE")
             reviewed[0]=${seen#* }
           fi
@@ -149,6 +154,10 @@ jobs:
             [map(.[0]), ($blobs | split("\n")[:-1]), ($reviewed | split("\n")[:-1]), ($hashes | split("\n")[:-1] | map(split(" ")))]
             | transpose | map({path: .[0], blob: .[1], reviewed: .[2], size: (.[3][0] | tonumber), xxh128: .[3][1]})
           ' "$rows" | gzip -c | base64 | tr -d '\n')
+          # Linux allows 128 KiB for one environment variable.
+          if (( ${#images} > 120000 )); then
+            refuse list 'The list of images is too long to hand over.'
+          fi
           echo "images=$images" >> "$GITHUB_OUTPUT"
 
   # Can write, so it runs no action, no CLI and nothing from the repository. It
@@ -329,7 +338,7 @@ jobs:
           case "$RESULT" in
             done) body='Restored the original image and recorded `via: "skip"` in the baseline. Future checks skip it until its contents change.' ;;
             pull) body='Not skipped: this only works on an open pull request with a branch in this repository.' ;;
-            list) body='Not skipped: the list of images in this comment is not valid. Use `glimpse skip` on each image.' ;;
+            list) body='Not skipped: the list of images in this comment is not valid, or too long. Use `glimpse skip` on each image.' ;;
             path) body='Not skipped: this comment is not on an AVIF, WebP, PNG, JPEG or GIF file. Comment on the image itself.' ;;
             marker) body='Not skipped: the description of this pull request does not name the commit with the original images. Restore its `glimpse-source` line, or use `glimpse skip` on your machine.' ;;
             original) body='Not skipped: the original commit has no supported image at this path. Use `glimpse skip` on your machine with a commit that has it.' ;;
@@ -341,11 +350,12 @@ jobs:
             *) body='This did not finish. Comment again, and look at the log of the workflow run if it keeps failing.' ;;
           esac
           if [[ "$RESULT" == done && "$COUNT" =~ ^[0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            what="$COUNT original images"
+            what="$COUNT images"
             if [[ "$COUNT" == 1 ]]; then
-              what='1 original image'
+              what='1 image'
             fi
-            body="Restored $what in $COMMIT. Future checks skip an image until its contents change."$'\n\n'"<!-- glimpse-skipped: $COMMIT -->"
+            # Some of them, or all, may have been restored before.
+            body="As of $COMMIT, this pull request has the original of $what. Future checks skip an image until its contents change."$'\n\n'"<!-- glimpse-skipped: $COMMIT -->"
           elif [[ -n "$RESULT" && "$COUNT" =~ ^[0-9]+$ && "$COUNT" != 1 ]]; then
             body+=$'\n\n'"None of the $COUNT images of this comment was changed."
           fi
