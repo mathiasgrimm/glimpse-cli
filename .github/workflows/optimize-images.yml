@@ -415,11 +415,13 @@ jobs:
             }
           }
 
-          const images = lines.map((line) => {
+          const received = lines.map((line) => {
             const [, before, after, blob, newBlob, size, newSize, path] = line.match(/^(\w+) (\w+) (\w+) (\w+) (\d+) (\d+) ([^]*)$/);
             const [score, psnr] = scores.get(`${before} ${after}`) ?? [null, null];
             return { path, blob, newBlob, size: Number(size), newSize: Number(newSize), score, psnr };
           });
+          // An image without a new version is not part of the PR.
+          const images = received.filter(({ blob, newBlob }) => blob !== newBlob);
           // The images to look at first: without a score, then the lowest.
           images.sort((a, b) => (a.score ?? -Infinity) - (b.score ?? -Infinity) || (a.path < b.path ? -1 : 1));
 
@@ -571,17 +573,23 @@ jobs:
           fi
 
           # An attempt that failed halfway leaves a review that nobody can see,
-          # and GitHub allows only one of those.
+          # and GitHub allows only one of those. The mark tells it from a review
+          # that another workflow is working on.
+          mark='<!-- glimpse-score-comments -->'
           pull=$(gh api graphql \
-            -f query='query($owner: String!, $name: String!, $pull: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pull) { id reviews(states: PENDING, first: 10) { nodes { id viewerDidAuthor } } } } }' \
+            -f query='query($owner: String!, $name: String!, $pull: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pull) { id state headRefOid reviews(states: PENDING, first: 10) { nodes { id body viewerDidAuthor } } } } }' \
             -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" -F pull="$PULL" | jq -ce '.data.repository.pullRequest')
-          for review in $(jq -r '.reviews.nodes[] | select(.viewerDidAuthor) | .id' <<< "$pull"); do
+          if [[ $(jq -r '"\(.state) \(.headRefOid)"' <<< "$pull") != "OPEN $COMMIT" ]]; then
+            echo '::notice::The PR changed in the meantime, so its images get no comments from this run.'
+            exit 0
+          fi
+          for review in $(jq -r --arg mark "$mark" '.reviews.nodes[] | select(.viewerDidAuthor and (.body | contains($mark))) | .id' <<< "$pull"); do
             gh api graphql -f query='mutation($review: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $review}) { clientMutationId } }' -f review="$review" > /dev/null
           done
 
           review=$(gh api graphql \
-            -f query='mutation($pull: ID!, $commit: GitObjectID!) { addPullRequestReview(input: {pullRequestId: $pull, commitOID: $commit}) { pullRequestReview { id } } }' \
-            -f pull="$(jq -r .id <<< "$pull")" -f commit="$COMMIT" | jq -er '.data.addPullRequestReview.pullRequestReview.id')
+            -f query='mutation($pull: ID!, $commit: GitObjectID!, $body: String!) { addPullRequestReview(input: {pullRequestId: $pull, commitOID: $commit, body: $body}) { pullRequestReview { id } } }' \
+            -f pull="$(jq -r .id <<< "$pull")" -f commit="$COMMIT" -f body="Quality scores from Glimpse, compared with the original images."$'\n\n'"$mark" | jq -er '.data.addPullRequestReview.pullRequestReview.id')
           while IFS= read -r comment; do
             body=$(jq -r --arg url "https://glimpseimg.com/compare#$GITHUB_REPOSITORY/pull/$PULL/" \
               '"\(.text)\n\n[Compare before and after](\($url)\(.file))\n\nTo keep the original image, reply `glimpse skip`.\n\n\(.marker)"' <<< "$comment")

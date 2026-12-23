@@ -235,7 +235,7 @@ final class OptimizeRun
     /** @var array<string, bool|string> The inputs of the caller. */
     public array $inputs = ['quality' => '', 'threshold' => '', 'comments' => true];
 
-    /** @var list<array{state: string, commit: string, comments: list<array{path: string, body: string}>}> The reviews of the bot on GitHub. */
+    /** @var list<array{state: string, commit: string, body: string, comments: list<array{path: string, body: string}>}> The reviews of the bot on GitHub. */
     public array $reviews = [];
 
     /** @var list<array<string, mixed>> Reviews of a person that say the same as the bot. */
@@ -263,7 +263,7 @@ final class OptimizeRun
             '-H' => $header = $argv[++$i],
             '-F' => [$name, $fields[$name]] = explode('=', $argv[++$i], 2),
             '--method' => $method = $argv[++$i],
-            '--paginate' => null,
+            '--paginate' => $paginate = true,
             default => $words[] = $argv[$i],
         };
     }
@@ -279,27 +279,33 @@ final class OptimizeRun
     if (is_file($run['reviews'])) {
         $run['botReviews'] = json_decode(file_get_contents($run['reviews']), true);
     }
-    $answer = function (array $reviews, array $data) use ($run): never {
+    $answer = function (array $reviews, array $data) use ($run, $operation): never {
         file_put_contents($run['reviews'], json_encode($reviews));
+        // GitHub did it, but the answer got lost.
+        if ($run['ghFails'] === 'after '.$operation) {
+            exit(1);
+        }
         exit(json_encode(['data' => $data]));
     };
     $pending = array_search('PENDING', array_column($run['botReviews'], 'state'), true);
     if ($operation === 'reviews') {
         [$fields['owner'], $fields['name'], $fields['pull']] === ['owner', 'repo', '7'] || exit(1);
-        echo json_encode(['data' => ['repository' => ['pullRequest' => ['id' => 'PR_7', 'reviews' => ['nodes' => [
-            ['id' => 'somebody else', 'viewerDidAuthor' => false],
-            ...($pending === false ? [] : [['id' => 'R_'.$pending, 'viewerDidAuthor' => true]]),
+        echo json_encode(['data' => ['repository' => ['pullRequest' => ['id' => 'PR_7', 'state' => 'OPEN', 'headRefOid' => $git('rev-parse', 'refs/heads/automation/glimpse-main'), 'reviews' => ['nodes' => [
+            ['id' => 'somebody else', 'body' => '<!-- glimpse-score-comments -->', 'viewerDidAuthor' => false],
+            ...($pending === false ? [] : [['id' => 'R_'.$pending, 'body' => $run['botReviews'][$pending]['body'], 'viewerDidAuthor' => true]]),
         ]]]]]]);
     } elseif ($operation === 'deletePullRequestReview' && $fields['review'] === 'R_'.$pending) {
         unset($run['botReviews'][$pending]);
         $answer(array_values($run['botReviews']), ['deletePullRequestReview' => []]);
     } elseif ($operation === 'addPullRequestReview' && $pending === false && $fields['pull'] === 'PR_7') {
-        $run['botReviews'][] = ['state' => 'PENDING', 'commit' => $fields['commit'], 'comments' => []];
+        $run['botReviews'][] = ['state' => 'PENDING', 'commit' => $fields['commit'], 'body' => $fields['body'], 'comments' => []];
         $answer($run['botReviews'], ['addPullRequestReview' => ['pullRequestReview' => ['id' => 'R_'.array_key_last($run['botReviews'])]]]);
-    } elseif ($operation === 'addPullRequestReviewThread' && $fields['review'] === 'R_'.$pending) {
+    } elseif ($operation === 'addPullRequestReviewThread' && $fields['review'] === 'R_'.$pending && str_contains($fields['query'], 'subjectType: FILE')
+        // Only a file that the PR changes can get a comment.
+        && $git('--literal-pathspecs', 'diff', '--name-only', 'main...automation/glimpse-main', '--', $fields['path']) !== '') {
         $run['botReviews'][$pending]['comments'][] = ['path' => $fields['path'], 'body' => $fields['body']];
         $answer($run['botReviews'], ['addPullRequestReviewThread' => ['thread' => ['id' => 'T']]]);
-    } elseif ($operation === 'submitPullRequestReview' && $fields['review'] === 'R_'.$pending) {
+    } elseif ($operation === 'submitPullRequestReview' && $fields['review'] === 'R_'.$pending && str_contains($fields['query'], 'event: COMMENT')) {
         $run['botReviews'][$pending]['state'] = 'COMMENTED';
         $answer($run['botReviews'], ['submitPullRequestReview' => ['pullRequestReview' => ['state' => 'COMMENTED']]]);
     } elseif ($call === 'repos/owner/repo/pulls/7/comments?per_page=100') {
@@ -307,6 +313,9 @@ final class OptimizeRun
         foreach ([['user' => 'somebody', 'reviews' => $run['copied']], ['user' => 'github-actions[bot]', 'reviews' => $run['botReviews']]] as $page) {
             $comments = array_merge(...array_column(array_filter($page['reviews'], fn (array $review): bool => $review['state'] !== 'PENDING'), 'comments'));
             echo json_encode(array_map(fn (array $comment): array => $comment + ['user' => ['login' => $page['user']]], $comments));
+            if (! isset($paginate)) {
+                break;
+            }
         }
     } elseif ($call === 'graphql') {
         if ([$fields['owner'], $fields['name']] !== ['owner', 'repo']) {
@@ -1600,6 +1609,7 @@ test('each image gets one comment with its scores, all in one review', function 
         ->and($run->reviews)->toBe([[
             'state' => 'COMMENTED',
             'commit' => $run->head('automation/glimpse-main'),
+            'body' => "Quality scores from Glimpse, compared with the original images.\n\n<!-- glimpse-score-comments -->",
             'comments' => [
                 ['path' => $odd, 'body' => $body('No SSIMULACRA2 score', 'images/a%20%281%29%20%232%25%0A%27%C3%BC%27.png', Images::png().$other)],
                 ['path' => 'images/photo.png', 'body' => $body('SSIMULACRA2 91.24, PSNR 43.70 dB', 'images/photo.png', wasteful(Images::png()))],
@@ -1645,7 +1655,7 @@ test('comments that failed halfway can be repeated', function (string $fails) {
     $run->ghFails = $fails;
     $run->run()->link();
     expect($run->results)->toBe(['process' => 'success', 'publish' => 'success', 'link' => 'failure'])
-        ->and(array_column($run->reviews, 'state'))->not->toContain('COMMENTED');
+        ->and(in_array('COMMENTED', array_column($run->reviews, 'state')))->toBe($fails === 'after submitPullRequestReview');
 
     $run->ghFails = '';
     $run->results = [];
@@ -1654,7 +1664,43 @@ test('comments that failed halfway can be repeated', function (string $fails) {
         ->and($run->reviews)->toHaveCount(1)
         ->and($run->reviews[0]['state'])->toBe('COMMENTED')
         ->and(array_column($run->reviews[0]['comments'], 'path'))->toBe(['images/new.png', 'images/photo.png']);
-})->with(['pulls/7/comments', 'reviews', 'addPullRequestReview ', 'addPullRequestReviewThread images/photo.png', 'submitPullRequestReview']);
+})->with(['pulls/7/comments', 'reviews', 'addPullRequestReview ', 'addPullRequestReviewThread images/photo.png', 'submitPullRequestReview', 'after addPullRequestReview', 'after addPullRequestReviewThread', 'after submitPullRequestReview']);
+
+test('the unfinished review of another workflow stays', function () {
+    $run = optimizeRun()->run();
+    $run->reviews = $others = [['state' => 'PENDING', 'commit' => 'x', 'body' => 'Not from Glimpse', 'comments' => [['path' => 'README.md', 'body' => 'Work in progress']]]];
+    $run->link();
+    expect($run->results['link'])->toBe('failure')
+        ->and($run->reviews)->toBe($others);
+
+    // It can be repeated after that workflow is done.
+    $run->reviews[0]['state'] = 'COMMENTED';
+    $run->results = [];
+    $run->link();
+    expect($run->results['link'])->toBe('success')
+        ->and($run->reviews)->toHaveCount(2);
+});
+
+test('a late repetition does not comment on a PR that has moved on', function () {
+    $run = optimizeRun()->run();
+    $run->commit(['README.md' => 'Something else'], 'automation/glimpse-main');
+    $run->link();
+
+    expect($run->results['link'])->toBe('success')
+        ->and($run->logs['Comment the scores on the images'])->toContain('::notice::The PR changed in the meantime')
+        ->and($run->reviews)->toBe([]);
+});
+
+test('an image without a new version is not mentioned', function () {
+    $run = optimizeRun()->process();
+    file_put_contents($run->artifact('images/done.png'), Images::png());
+    $run->publish()->link();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success', 'link' => 'success'], implode("\n", $run->logs))
+        ->and($run->pulls[0]['body'])->toContain('**1 image, ')
+        ->and($run->pulls[0]['body'])->not->toContain('done.png')
+        ->and(array_column($run->reviews[0]['comments'], 'path'))->toBe(['images/photo.png']);
+});
 
 test('the comments can be turned off', function () {
     $run = optimizeRun();
