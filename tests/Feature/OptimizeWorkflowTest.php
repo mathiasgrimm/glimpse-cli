@@ -1666,9 +1666,9 @@ test('comments that failed halfway can be repeated', function (string $fails) {
         ->and(array_column($run->reviews[0]['comments'], 'path'))->toBe(['images/new.png', 'images/photo.png']);
 })->with(['pulls/7/comments', 'reviews', 'addPullRequestReview ', 'addPullRequestReviewThread images/photo.png', 'submitPullRequestReview', 'after addPullRequestReview', 'after addPullRequestReviewThread', 'after submitPullRequestReview']);
 
-test('the unfinished review of another workflow stays', function () {
+test('the unfinished review of another workflow stays', function (string $body) {
     $run = optimizeRun()->run();
-    $run->reviews = $others = [['state' => 'PENDING', 'commit' => 'x', 'body' => 'Not from Glimpse', 'comments' => [['path' => 'README.md', 'body' => 'Work in progress']]]];
+    $run->reviews = $others = [['state' => 'PENDING', 'commit' => 'x', 'body' => $body, 'comments' => [['path' => 'README.md', 'body' => 'Work in progress']]]];
     $run->link();
     expect($run->results['link'])->toBe('failure')
         ->and($run->reviews)->toBe($others);
@@ -1679,7 +1679,10 @@ test('the unfinished review of another workflow stays', function () {
     $run->link();
     expect($run->results['link'])->toBe('success')
         ->and($run->reviews)->toHaveCount(2);
-});
+})->with([
+    'Not from Glimpse',
+    "> Quality scores from Glimpse, compared with the original images.\n\n<!-- glimpse-score-comments -->\n\nA quote",
+]);
 
 test('a late repetition does not comment on a PR that has moved on', function () {
     $run = optimizeRun()->run();
