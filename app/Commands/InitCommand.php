@@ -9,6 +9,7 @@ use MathiasGrimm\GlimpseCli\Support\IgnoreFile;
 use MathiasGrimm\GlimpseCli\Support\Paths;
 use MathiasGrimm\GlimpseCli\Support\ScaffoldFile;
 use MathiasGrimm\GlimpsePhp\ApiException;
+use Symfony\Component\Process\Process;
 
 class InitCommand extends Command
 {
@@ -108,14 +109,16 @@ class InitCommand extends Command
         YAML;
 
     /**
-     * Complete post-merge workflow, also published in the automatic optimization docs.
+     * Complete optimization workflow, also published in the automatic
+     * optimization docs. init replaces main with the default branch.
      */
     public const OPTIMIZE_TEMPLATE = <<<'YAML'
         name: Automatic image optimization by Glimpse
 
         on:
-          pull_request_target:
-            types: [closed]
+          push:
+            # List every branch whose images should be optimized.
+            branches: [main]
           pull_request_review_comment:
             types: [created]
 
@@ -127,7 +130,7 @@ class InitCommand extends Command
         # "Allow GitHub Actions to create and approve pull requests".
         jobs:
           optimize-images:
-            if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+            if: github.event_name == 'push'
             uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@v1
             secrets:
               GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }} # Optional
@@ -145,6 +148,9 @@ class InitCommand extends Command
     private ?string $workflowWritten = null;
 
     private bool $workflowKept = false;
+
+    /** The branch that the written optimize workflow lists. */
+    private string $workflowBranch = 'main';
 
     public function handle(): int
     {
@@ -285,7 +291,7 @@ class InitCommand extends Command
         }
 
         if ($mode === null && $this->isGitRoot($root) && $this->input->isInteractive()) {
-            $this->line('Check and optimize: after a PR merges, open an optimization PR. GLIMPSE_TOKEN is optional.');
+            $this->line("Check and optimize: after a push to {$this->defaultBranch($root)}, open an optimization PR. GLIMPSE_TOKEN is optional.");
             $this->line('Check only: check pull requests and pushes to main. The token is optional.');
             $choice = $this->choice('Which GitHub Actions workflow would you like?', [
                 'Check and optimize',
@@ -308,7 +314,13 @@ class InitCommand extends Command
             return;
         }
 
-        $template = $mode === 'check' ? self::WORKFLOW_TEMPLATE : self::OPTIMIZE_TEMPLATE;
+        $template = self::WORKFLOW_TEMPLATE;
+
+        if ($mode === 'optimize') {
+            $this->workflowBranch = $this->defaultBranch($root);
+            $template = str_replace('branches: [main]', 'branches: ['.$this->branchFilter($this->workflowBranch).']', self::OPTIMIZE_TEMPLATE);
+        }
+
         ScaffoldFile::write($root, self::WORKFLOW_PATH, $template, replace: $exists);
         $this->info($exists
             ? 'Recreated '.self::WORKFLOW_PATH.' from the starter template.'
@@ -325,13 +337,44 @@ class InitCommand extends Command
         return file_exists($root.'/.git');
     }
 
+    /**
+     * The default branch that Git recorded for origin, without a network
+     * request. main when there is no Git, no origin, or no such record.
+     */
+    private function defaultBranch(string $root): string
+    {
+        $prefix = 'refs/remotes/origin/';
+        $process = new Process(['git', 'symbolic-ref', '--quiet', $prefix.'HEAD'], $root);
+        $process->run();
+        $ref = rtrim($process->getOutput(), "\n");
+
+        return $process->isSuccessful() && str_starts_with($ref, $prefix) ? substr($ref, strlen($prefix)) : 'main';
+    }
+
+    /**
+     * A branch name as an item of a YAML list that GitHub reads as patterns.
+     * Of the characters with a meaning in a pattern, Git allows only + and !
+     * in a branch name.
+     */
+    private function branchFilter(string $branch): string
+    {
+        $pattern = addcslashes($branch, '+!');
+
+        // Anything that YAML could read as something else than this text.
+        if (! preg_match('~^[a-z][\w./-]*$~iD', $pattern) || preg_match('~^(true|false|null|yes|no|on|off|y|n)$~iD', $pattern)) {
+            return "'".str_replace("'", "''", $pattern)."'";
+        }
+
+        return $pattern;
+    }
+
     private function printNextSteps(bool $baselineEmpty): void
     {
         if ($baselineEmpty && $this->workflowWritten !== null) {
             $this->newLine();
             $this->warn($this->workflowWritten === 'check'
                 ? 'The baseline is empty. The check-only workflow will fail on images above the threshold.'
-                : 'The baseline is empty. After the next PR merges, automatic optimization will process all images reported by check and open a PR.');
+                : "The baseline is empty. After the next push to {$this->workflowBranch}, automatic optimization will process all images reported by check and open a PR.");
         }
 
         $steps = ['Review '.IgnoreFile::FILENAME.' and tune the patterns for your project.'];
@@ -344,7 +387,8 @@ class InitCommand extends Command
             $steps[] = 'Optional: set the GLIMPSE_TOKEN secret for higher rate limits: gh secret set GLIMPSE_TOKEN';
 
             if ($this->workflowWritten === 'optimize') {
-                $steps[] = 'Install the workflow on your default branch and allow GitHub Actions to create pull requests. Generated PR checks require approval.';
+                $steps[] = "The workflow runs on pushes to {$this->workflowBranch}. To optimize other branches too, add them to branches in ".self::WORKFLOW_PATH.'. Each listed branch needs this file.';
+                $steps[] = 'Allow GitHub Actions to create pull requests. Generated PR checks require approval.';
                 $steps[] = 'Optimization uses quality 85, keeps formats and filenames, and may remove metadata. See https://glimpseimg.com/docs/cli/automatic-optimization';
             }
             $steps[] = 'Commit '.IgnoreFile::FILENAME.', '.BaselineFile::FILENAME.', and '.self::WORKFLOW_PATH.'.';

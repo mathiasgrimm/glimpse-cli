@@ -96,17 +96,52 @@ function workflowCheckouts(string $file): array
 
 /**
  * Replace the expressions in a workflow value the way GitHub does before a
- * step runs. An expression the test does not know is an error.
+ * step runs: a name, or the first of several names that has a value. An
+ * expression the test does not know is an error.
  *
- * @param  array<string, string>  $context
+ * @param  array<string, mixed>  $context
  */
 function resolveExpressions(string $value, array $context): string
 {
-    return (string) preg_replace_callback(
-        '/\$\{\{ *(.+?) *\}\}/',
-        fn (array $match): string => $context[$match[1]] ?? throw new RuntimeException("Unexpected expression [{$match[1]}]."),
-        $value,
-    );
+    return (string) preg_replace_callback('/\$\{\{ *(.+?) *\}\}/', function (array $match) use ($context): string {
+        $value = '';
+        foreach (explode(' || ', $match[1]) as $name) {
+            array_key_exists($name, $context) || throw new RuntimeException("Unexpected expression [{$match[1]}].");
+            $value = (string) $context[$name];
+            if ($value !== '') {
+                break;
+            }
+        }
+
+        return $value;
+    }, $value);
+}
+
+/**
+ * What GitHub knows about an event for the given destination branch: a push to
+ * it, or the merge of a pull request into it. A property that the event does
+ * not have is null.
+ *
+ * @param  array<string, mixed>  $changes
+ * @return array<string, mixed>
+ */
+function githubEvent(string $event = 'push', string $branch = 'main', array $changes = []): array
+{
+    $push = $event === 'push';
+
+    return array_replace([
+        'github.event_name' => $event,
+        // The events of a pull request do not run on its base.
+        'github.ref_name' => match ($event) {
+            'push' => $branch,
+            'pull_request', 'pull_request_review_comment' => '7/merge',
+            default => 'the-default-branch',
+        },
+        'github.ref_type' => 'branch',
+        'github.event.deleted' => $push ? false : null,
+        'github.event.pull_request.merged' => $push ? null : true,
+        'github.event.pull_request.base.ref' => $push ? null : $branch,
+    ], $changes);
 }
 
 /**
@@ -162,6 +197,9 @@ final class OptimizeRun
 
     /** @var array<string, array{mode: string, contents: string}>|null What the PR step commits. */
     public ?array $published = null;
+
+    /** @var array<string, mixed> The event that starts the workflow. */
+    public array $event;
 
     private int $run = 0;
 
@@ -254,6 +292,7 @@ final class OptimizeRun
 
     public function __construct(private readonly string $root)
     {
+        $this->event = githubEvent();
         mkdir($root.'/bin', 0755, true);
         foreach (['php' => '', 'gh' => escapeshellarg($root.'/gh.php')] as $name => $script) {
             file_put_contents($root.'/bin/'.$name, "#!/bin/bash\nexec ".escapeshellarg(PHP_BINARY).' '.$script.' "$@"'."\n");
@@ -296,6 +335,12 @@ final class OptimizeRun
         $author = $this->root.'/author';
         $this->git(['commit', '--quiet', '--amend', '--message=Rewritten'], $author);
         $this->git(['push', '--quiet', '--force', 'origin', 'HEAD:refs/heads/main'], $author);
+    }
+
+    /** @return list<string> The branches on GitHub. */
+    public function branches(): array
+    {
+        return explode("\n", $this->git(['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'], $this->root.'/remote.git'));
     }
 
     /** The commit of a branch on GitHub, or an empty string without it. */
@@ -393,10 +438,7 @@ final class OptimizeRun
         $workspace = $this->directory($name.'/workspace');
         mkdir($temp, 0755, true);
         mkdir($workspace);
-        $context += [
-            'github.event_name' => 'pull_request_target',
-            'github.event.pull_request.merged' => true,
-            'github.event.pull_request.base.ref' => 'main',
+        $context += $this->event + [
             'github.token' => $name.'-token',
             'secrets.GITHUB_TOKEN' => $name.'-token',
             'secrets.GLIMPSE_TOKEN' => 'personal-token',
@@ -406,6 +448,10 @@ final class OptimizeRun
             'job.workflow_sha' => str_repeat('c', 40),
             'runner.temp' => $temp,
         ];
+        $env = array_map(fn (string $value): string => resolveExpressions($value, $context), workflow('optimize-images.yml')['env'] ?? []);
+        foreach ($env as $variable => $value) {
+            $context["env.{$variable}"] = $value;
+        }
 
         if (! $this->holds($job['if'] ?? 'success()', $context, ! in_array('failure', $this->results, true))) {
             $this->results[$name] = 'skipped';
@@ -442,7 +488,7 @@ final class OptimizeRun
                 'branchMovesTo' => $name === 'process' ? $this->branchMovesTo : '',
                 'cliStatus' => $this->cliStatus,
             ], JSON_THROW_ON_ERROR));
-            $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', $temp.'/script.sh'], $workspace, $resolve($step['env'] ?? []) + [
+            $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', $temp.'/script.sh'], $workspace, $resolve($step['env'] ?? []) + $env + [
                 'PATH' => $this->root.'/bin:'.getenv('PATH'),
                 'RUNNER_TEMP' => $temp,
                 'GITHUB_OUTPUT' => $temp.'/output',
@@ -482,9 +528,12 @@ final class OptimizeRun
         if (! preg_match('/\b(always|success|failure|cancelled)\(\)/', $condition)) {
             $condition = "success() && ({$condition})";
         }
-        $code = preg_replace_callback("/'[^']*'|\w+\(\)|[a-z_]+(\.\w+)+/", function (array $match) use ($context): string {
+        $code = preg_replace_callback("/'[^']*'|\w+\(\)|startsWith(?=\()|[a-z_]+(\.\w+)+/", function (array $match) use ($context): string {
             if ($match[0][0] === "'") {
                 return $match[0];
+            }
+            if ($match[0] === 'startsWith') {
+                return 'str_starts_with';
             }
             expect(array_keys($context))->toContain($match[0]);
 
@@ -540,7 +589,7 @@ final class OptimizeRun
         }
         $this->git(['commit', '--quiet', '--message='.$with['commit-message']], $workspace);
         $this->git(['push', '--quiet', '--force', 'origin', 'HEAD:refs/heads/'.$with['branch']], $workspace);
-        $this->openPull('', ['body' => $with['body']]);
+        $this->openPull('', ['body' => $with['body'], 'head' => ['ref' => $with['branch']], 'base' => ['ref' => $with['base']]]);
     }
 
     /** @param list<string> $arguments */
@@ -606,11 +655,11 @@ test('CI runs with a read-only token that is not left in the checkout', function
         ->and(workflowStep($workflow, 'actions/checkout')['with'])->toBe(['persist-credentials' => false]);
 });
 
-test('the reusable workflows only run for their event', function (string $file, string $condition) {
+test('the reusable workflows only run for their event', function (string $file, string $condition, array $env) {
     $workflow = workflow($file);
 
     expect(array_keys($workflow['on']))->toBe(['workflow_call'])
-        ->and($workflow)->not->toHaveKey('env')
+        ->and($workflow['env'] ?? [])->toBe($env)
         ->and(workflowJob($workflow)['if'])->toBe($condition);
     foreach ($workflow['jobs'] as $job) {
         expect($job)->not->toHaveKey('env')
@@ -619,15 +668,20 @@ test('the reusable workflows only run for their event', function (string $file, 
             ->and($job['timeout-minutes'])->toBeInt();
     }
 })->with([
-    ['optimize-images.yml', "github.event_name == 'pull_request_target' && github.event.pull_request.merged == true"],
-    ['skip-image.yml', "github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'"],
+    [
+        'optimize-images.yml',
+        "(github.event_name == 'push' && github.ref_type == 'branch' && github.event.deleted == false && !startsWith(github.ref_name, 'automation/glimpse-'))"
+            ." || (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)",
+        ['BASE' => '${{ github.event.pull_request.base.ref || github.ref_name }}'],
+    ],
+    ['skip-image.yml', "github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'", []],
 ]);
 
 test('the optimization workflow queues whole runs per destination branch instead of replacing them', function () {
     $workflow = workflow('optimize-images.yml');
 
     expect($workflow['concurrency'])->toBeMapping([
-        'group' => 'glimpse-optimize-${{ github.event.pull_request.base.ref }}',
+        'group' => 'glimpse-optimize-${{ github.event.pull_request.base.ref || github.ref_name }}',
         'queue' => 'max',
         'cancel-in-progress' => false,
     ]);
@@ -647,6 +701,15 @@ test('the skip workflow runs one at a time per destination branch', function () 
             'cancel-in-progress' => false,
         ]);
 });
+
+test('both workflows use the same group for a destination branch with every event', function (string $branch) {
+    $optimize = workflow('optimize-images.yml')['concurrency']['group'];
+    $skip = workflowJob(workflow('skip-image.yml'))['concurrency']['group'];
+
+    expect(resolveExpressions($optimize, githubEvent('push', $branch)))->toBe('glimpse-optimize-'.$branch)
+        ->and(resolveExpressions($optimize, githubEvent('pull_request_target', $branch)))->toBe('glimpse-optimize-'.$branch)
+        ->and(resolveExpressions($skip, githubEvent('pull_request_review_comment', $branch)))->toBe('glimpse-optimize-'.$branch);
+})->with(['main', 'release/1.x']);
 
 test('only the publish job of the optimization workflow can write', function () {
     $workflow = workflow('optimize-images.yml');
@@ -796,7 +859,7 @@ test('the reusable workflows move the CLI out of the workspace and fail without 
 
 test('the optimization workflow checks out the destination branch without keeping the token', function () {
     $checkout = [
-        'ref' => 'refs/heads/${{ github.event.pull_request.base.ref }}',
+        'ref' => 'refs/heads/${{ env.BASE }}',
         'persist-credentials' => false,
     ];
 
@@ -827,8 +890,8 @@ test('the optimization workflow inputs and token are optional', function () {
 test('the optimization workflow publishes to its own branch against the destination branch', function () {
     expect(workflowStep(workflow('optimize-images.yml'), 'peter-evans/create-pull-request', 'publish')['with'])->toBeMapping([
         'token' => '${{ secrets.GITHUB_TOKEN }}',
-        'base' => '${{ github.event.pull_request.base.ref }}',
-        'branch' => 'automation/glimpse-${{ github.event.pull_request.base.ref }}',
+        'base' => '${{ env.BASE }}',
+        'branch' => 'automation/glimpse-${{ env.BASE }}',
         'title' => 'Optimize images',
         'commit-message' => 'Optimize images',
         'body' => <<<'MD'
@@ -936,6 +999,67 @@ test('the optimization workflow publishes only the optimized images and the base
         ->and($run->calls('gh'))->toBe([['gh', 'graphql', 'process-token'], ['gh', 'graphql', 'publish-token']])
         ->and($run->calls('cli'))->toBe([['cli', ['check', '.', '--fix'], 'personal-token', false]]);
 });
+
+test('the optimization workflow does the same for a push and for a merged pull request', function (string $event, string $branch) {
+    $photo = wasteful(Images::png());
+    $automation = 'automation/glimpse-'.$branch;
+    $run = optimizeRun();
+    $run->event = githubEvent($event, $branch);
+    $source = $run->commit(['images/new.png' => $photo], $branch);
+    // Only the destination branch has this commit and its image.
+    if ($branch !== 'main') {
+        $run->commit(['README.md' => 'Something else']);
+    }
+    $run->images['images/new.png'] = Images::png();
+    $run->run();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
+        ->and(array_keys($run->published))->toBe(['.glimpse-baseline.json', 'images/new.png', 'images/photo.png'])
+        ->and($run->branches())->toEqualCanonicalizing(array_unique([$automation, $branch, 'main']))
+        ->and($run->pulls)->toHaveCount(1)
+        ->and($run->pulls[0]['base']['ref'])->toBe($branch)
+        ->and($run->pulls[0]['head']['ref'])->toBe($automation)
+        ->and($run->pulls[0]['body'])->toContain("<!-- glimpse-source: {$source} -->");
+
+    // The next run finds that PR, and has nothing to add to it.
+    $run->run();
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'skipped'], implode("\n", $run->logs))
+        ->and($run->calls('cli'))->toBe([]);
+
+    // After another commit it keeps the skips of the PR and replaces it.
+    $run->commit(['.glimpse-baseline.json' => baselineOf(['images/new.png' => [$photo, 'skip']])], $automation);
+    $source = $run->commit(['images/other.png' => Images::png()], $branch);
+    $run->run();
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
+        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix', '--skips-from='.$run->directory('process/temp').'/open-pr-baseline.json'])
+        ->and(array_keys($run->published))->toBe(['.glimpse-baseline.json', 'images/photo.png'])
+        ->and($run->pulls)->toHaveCount(1)
+        ->and($run->pulls[0]['body'])->toContain("<!-- glimpse-source: {$source} -->");
+})->with(['push', 'pull_request_target'])->with(['main', 'release/1.x']);
+
+test('the optimization workflow does nothing for any other event', function (array $event) {
+    $run = optimizeRun();
+    // The branch exists, so that nothing but the condition stops the run.
+    $run->commit(['README.md' => 'Something else'], 'automation/glimpse-main');
+    $before = $run->head('automation/glimpse-main');
+    $run->event = $event;
+    $run->run();
+
+    expect($run->results)->toBe(['process' => 'skipped', 'publish' => 'skipped'])
+        ->and($run->calls('gh'))->toBe([])
+        ->and($run->calls('cli'))->toBe([])
+        ->and($run->branches())->toBe(['automation/glimpse-main', 'main'])
+        ->and($run->head('automation/glimpse-main'))->toBe($before);
+})->with([
+    'a tag' => [githubEvent(changes: ['github.ref_type' => 'tag'])],
+    // GitHub then gives the default branch as the ref.
+    'a deleted branch' => [githubEvent(changes: ['github.event.deleted' => true])],
+    'a push to its own PR' => [githubEvent(branch: 'automation/glimpse-main')],
+    'a pull request closed without a merge' => [githubEvent('pull_request_target', changes: ['github.event.pull_request.merged' => false])],
+    'a merged pull request with its own token' => [githubEvent('pull_request')],
+    'a comment' => [githubEvent('pull_request_review_comment')],
+    'a manual run' => [githubEvent('workflow_dispatch', changes: ['github.ref_name' => 'main', 'github.event.pull_request.merged' => null, 'github.event.pull_request.base.ref' => null])],
+]);
 
 test('the optimization workflow handles any file name and keeps file modes', function () {
     $names = [
@@ -1506,6 +1630,24 @@ JS;
 
     expect(json_decode($process->getOutput(), true))
         ->toMatchArray(['owner' => 'owner', 'repo' => 'repo', 'pull_number' => 7, 'comment_id' => 42]);
+});
+
+test('the init template starts on a push to the listed branches and on a comment', function () {
+    $workflow = Yaml::parse(InitCommand::OPTIMIZE_TEMPLATE);
+
+    expect($workflow['on'])->toBe([
+        'push' => ['branches' => ['main']],
+        'pull_request_review_comment' => ['types' => ['created']],
+    ])
+        ->and(array_map(fn (array $job): string => $job['if'], $workflow['jobs']))->toBe([
+            'optimize-images' => "github.event_name == 'push'",
+            'skip-image' => "github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'",
+        ])
+        ->and(InitCommand::OPTIMIZE_TEMPLATE)->toContain("# List every branch whose images should be optimized.\n    branches: [main]\n");
+});
+
+test('this repository uses the workflow that init writes', function () {
+    expect(rtrim(file_get_contents(base_path(InitCommand::WORKFLOW_PATH))))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
 });
 
 test('the init template calls the published reusable workflows without embedding their steps', function () {
