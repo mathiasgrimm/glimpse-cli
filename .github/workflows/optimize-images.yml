@@ -18,19 +18,63 @@ on:
         description: Optional personal Glimpse token for higher limits.
         required: false
 
-permissions:
-  contents: write
-  pull-requests: write
+# One run at a time per destination branch, over both jobs. Waiting runs do not
+# start in a fixed order, so every run reads the current state first.
+concurrency:
+  group: glimpse-optimize-${{ github.event.pull_request.base.ref }}
+  queue: max
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
-  optimize-images:
+  # Handles the images and the CLI with a token that can only read.
+  process:
     if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
-    concurrency:
-      group: glimpse-optimize-${{ github.event.pull_request.base.ref }}
-      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      head: ${{ steps.state.outputs.head }}
+      sha: ${{ steps.original.outputs.sha }}
+      changed: ${{ steps.handover.outputs.changed }}
     steps:
+      # The skips of the open PR are not on the destination branch yet. Any
+      # failure here stops the run, because going on would undo them.
+      - name: Read the open optimization PR
+        id: state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          branch="automation/glimpse-$BASE"
+          head=$(gh api graphql \
+            -f query='query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { target { oid } } } }' \
+            -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" -f ref="refs/heads/$branch" |
+            jq -er '.data.repository // error("no repository") | .ref.target.oid // ""')
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          if [[ -z "$head" ]]; then
+            exit 0
+          fi
+
+          pulls=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f head="$GITHUB_REPOSITORY_OWNER:$branch" -f base="$BASE" -f per_page=100 |
+            jq -ce 'map(select(.head.repo.full_name == env.GITHUB_REPOSITORY))')
+          if [[ "$pulls" == '[]' ]]; then
+            exit 0
+          fi
+          source=$(jq -r '.[0].body // "" | capture("<!-- glimpse-source: (?<sha>[0-9a-f]{40}) -->").sha' <<< "$pulls")
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+
+          blob=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$head" |
+            jq -er 'if .truncated then error("incomplete tree") else [.tree[] | select(.path == ".glimpse-baseline.json").sha][0] // "" end')
+          if [[ -n "$blob" ]]; then
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/git/blobs/$blob" > "$RUNNER_TEMP/open-pr-baseline.json"
+          fi
+
       - name: Set up PHP
         uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
         with:
@@ -50,8 +94,7 @@ jobs:
           sparse-checkout: builds/glimpse
           sparse-checkout-cone-mode: false
 
-      # Leave nothing in the workspace: it becomes the checkout that is
-      # scanned and committed.
+      # Leave nothing in the workspace: it becomes the checkout that is scanned.
       - name: Move the CLI out of the workspace
         shell: bash
         run: |
@@ -69,9 +112,19 @@ jobs:
 
       - name: Remember the original commit
         id: original
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        shell: bash
+        env:
+          OPEN_PR_SOURCE: ${{ steps.state.outputs.source }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$OPEN_PR_SOURCE" == "$sha" ]]; then
+            echo "The open PR already covers $sha."
+            echo 'covered=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check and optimize reported images
+        if: steps.original.outputs.covered != 'true'
         shell: bash
         env:
           # Optional. Personal tokens provide higher limits.
@@ -79,7 +132,18 @@ jobs:
           GLIMPSE_QUALITY: ${{ inputs.quality }}
           GLIMPSE_THRESHOLD: ${{ inputs.threshold }}
         run: |
+          if [[ -L .glimpse-baseline.json ]]; then
+            echo '::error::.glimpse-baseline.json is a symlink. Replace it with a regular file.'
+            exit 1
+          fi
+          # The CLI records what it optimized only in a baseline that exists.
+          if [[ ! -e .glimpse-baseline.json ]]; then
+            echo '{"files":{}}' > .glimpse-baseline.json
+          fi
           args=(check . --fix)
+          if [[ -f "$RUNNER_TEMP/open-pr-baseline.json" ]]; then
+            args+=(--skips-from="$RUNNER_TEMP/open-pr-baseline.json")
+          fi
           if [[ -n "$GLIMPSE_THRESHOLD" ]]; then
             args+=(--threshold="$GLIMPSE_THRESHOLD")
           fi
@@ -87,6 +151,195 @@ jobs:
             args+=(--quality="$GLIMPSE_QUALITY")
           fi
           php "$RUNNER_TEMP/glimpse" "${args[@]}"
+
+      # Each image is named by the hash of its path, so that the next job never
+      # takes a path from here.
+      - name: Collect the changed files
+        id: handover
+        if: steps.original.outputs.covered != 'true'
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/handover"
+          changed=false
+          git --icase-pathspecs diff --name-only --diff-filter=M -z -- '*.avif' '*.webp' '*.png' '*.jpg' '*.jpeg' '*.gif' > "$RUNNER_TEMP/changed"
+          while IFS= read -r -d '' path; do
+            hash=$(printf '%s' "$path" | sha256sum)
+            cp -- "$path" "$RUNNER_TEMP/handover/${hash%% *}"
+            changed=true
+          done < "$RUNNER_TEMP/changed"
+
+          baseline=$(git status --porcelain -- .glimpse-baseline.json)
+          if [[ -n "$baseline" ]]; then
+            entries=$(jq '.files | length' .glimpse-baseline.json)
+            # A new baseline without entries is not worth adding.
+            if [[ "$entries" != 0 ]]; then
+              cp .glimpse-baseline.json "$RUNNER_TEMP/handover/baseline.json"
+              changed=true
+            fi
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Hand over the changed files
+        if: steps.handover.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimpse-optimized-images
+          path: ${{ runner.temp }}/handover
+          if-no-files-found: error
+          retention-days: 1
+
+  # Can write, so it runs nothing from the CLI or the repository, and trusts
+  # nothing it receives from the job above.
+  publish:
+    needs: process
+    # Also without changes: that is how an outdated PR gets closed.
+    if: needs.process.outputs.changed == 'true' || (needs.process.outputs.changed == 'false' && needs.process.outputs.head != '')
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # With some history, because the branch may have moved in the meantime.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.pull_request.base.ref }}
+          fetch-depth: 100
+          persist-credentials: false
+
+      - name: Verify the original commit
+        id: original
+        shell: bash
+        env:
+          SHA: ${{ needs.process.outputs.sha }}
+        run: |
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::The original commit is not a commit ID.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SHA" HEAD; then
+            echo '::error::The original commit is not in the recent history of the destination branch. Re-run all jobs.'
+            exit 1
+          fi
+          if ! git diff --quiet "$SHA" HEAD -- .glimpse-baseline.json; then
+            echo '::error::The baseline changed on the destination branch in the meantime. Re-run all jobs.'
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Receive the changed files
+        if: needs.process.outputs.changed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glimpse-optimized-images
+          path: ${{ runner.temp }}/received
+
+      - name: Verify and apply the images
+        if: needs.process.outputs.changed == 'true'
+        shell: bash
+        env:
+          SHA: ${{ steps.original.outputs.sha }}
+        run: |
+          refuse() {
+            echo "::error::$1"
+            exit 1
+          }
+          received="$RUNNER_TEMP/received"
+          applied=0
+          : > "$RUNNER_TEMP/sizes"
+          git --icase-pathspecs ls-files -s -z -- '*.avif' '*.webp' '*.png' '*.jpg' '*.jpeg' '*.gif' > "$RUNNER_TEMP/tracked"
+          while IFS= read -r -d '' entry; do
+            # Each entry is "<mode> <blob> <stage><tab><path>".
+            path=${entry#*$'\t'}
+            if [[ "$entry" != 100644\ * && "$entry" != 100755\ * ]]; then
+              continue
+            fi
+            hash=$(printf '%s' "$path" | sha256sum)
+            file="$received/${hash%% *}"
+            size=$(wc -c < "$path")
+            if [[ -e "$file" || -L "$file" ]]; then
+              name=$(printf '%q' "$path")
+              if [[ ! -f "$file" || -L "$file" || ! -s "$file" ]]; then
+                refuse "The new version of $name is not a file with content."
+              fi
+              new_size=$(wc -c < "$file")
+              if (( new_size > size )); then
+                refuse "The new version of $name is larger than the original."
+              fi
+              type=$(file --brief --mime-type - < "$path")
+              new_type=$(file --brief --mime-type - < "$file")
+              if [[ "$type" != image/* || "$new_type" != "$type" ]]; then
+                refuse "The new version of $name is $new_type, the original is $type."
+              fi
+              if ! git --literal-pathspecs diff --quiet "$SHA" HEAD -- "$path"; then
+                refuse "$name changed on the destination branch in the meantime. Re-run all jobs."
+              fi
+              # Copy the bytes only, so that the file keeps its mode.
+              cat "$file" > "$path"
+              size=$new_size
+              applied=$((applied + 1))
+            fi
+            printf '%d %s\0' "$size" "$path" >> "$RUNNER_TEMP/sizes"
+          done < "$RUNNER_TEMP/tracked"
+
+          count=$(find "$received" -mindepth 1 ! -path "$received/baseline.json" | wc -l)
+          if (( count != applied )); then
+            refuse 'Received a file that belongs to no tracked image.'
+          fi
+
+      - name: Verify and apply the baseline
+        if: needs.process.outputs.changed == 'true'
+        shell: bash
+        run: |
+          refuse() {
+            echo "::error::$1"
+            exit 1
+          }
+          received="$RUNNER_TEMP/received/baseline.json"
+          if [[ ! -e "$received" && ! -L "$received" ]]; then
+            exit 0
+          fi
+          if [[ ! -f "$received" || -L "$received" || -L .glimpse-baseline.json ]]; then
+            refuse 'The baseline is not a regular file.'
+          fi
+
+          original="$RUNNER_TEMP/original-baseline.json"
+          echo '{"files":{}}' > "$original"
+          if [[ -e .glimpse-baseline.json ]]; then
+            cp .glimpse-baseline.json "$original"
+          fi
+          problem=$(jq -nr --slurpfile old "$original" --slurpfile new "$received" --rawfile sizes "$RUNNER_TEMP/sizes" '
+            def valid: type == "object" and (.size | type == "number" and . == floor and . >= 0) and (.xxh128 | type == "string") and (.via | type == "string");
+            ($old[0].files // {} | if . == [] then {} else . end) as $before
+            | $new[0].files as $after
+            | ($sizes | split("\u0000")[:-1] | map({key: .[index(" ") + 1:], value: (.[:index(" ")] | tonumber)}) | from_entries) as $size
+            | if ($new | length) != 1 or ($after | type) != "object" or any($after[]; valid | not) then "is not in the format of Glimpse"
+              elif $new[0] | has("_readme") and (._readme | type != "array" or any(type != "string")) then "has an unknown _readme"
+              elif ($before | keys) - ($after | keys) != [] then "lost an entry"
+              elif any($after | to_entries[]; .value != $before[.key] and .value.size != $size[.key]) then "has an entry that does not match a tracked image"
+              else empty end')
+          if [[ -n "$problem" ]]; then
+            refuse "The new baseline $problem."
+          fi
+          # Write only the values checked above, in the format of the CLI.
+          jq -a --indent 4 '{_readme, files: (.files | map_values({size: (.size | floor), xxh128, via}))} | del(._readme | nulls)' "$received" > .glimpse-baseline.json
+
+      # The PR step replaces the branch. A skip added since it was read would be lost.
+      - name: Verify that the PR branch did not move
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          EXPECTED: ${{ needs.process.outputs.head }}
+        run: |
+          head=$(gh api graphql \
+            -f query='query($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { target { oid } } } }' \
+            -f owner="$GITHUB_REPOSITORY_OWNER" -f name="${GITHUB_REPOSITORY#*/}" -f ref="refs/heads/automation/glimpse-$BASE" |
+            jq -er '.data.repository // error("no repository") | .ref.target.oid // ""')
+          if [[ "$head" != "$EXPECTED" ]]; then
+            echo '::error::The PR branch changed in the meantime. Re-run all jobs to keep that change.'
+            exit 1
+          fi
 
       # In Settings → Actions → General → Workflow permissions, enable
       # "Allow GitHub Actions to create and approve pull requests".
