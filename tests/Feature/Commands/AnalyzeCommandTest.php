@@ -447,3 +447,30 @@ test('the batch json includes the baseline-skipped count', function () {
         ->and($decoded['files'])->toHaveCount(1)
         ->and($decoded['baseline_skipped'])->toBe(1);
 });
+
+test('--update-baseline records two images that differ by a backslash under their own names', function () {
+    chdirWorkspace();
+    $nested = createImage('assets/photo.jpeg', Images::jpg().'nested');
+    $root = createImage('assets\\photo.jpeg', Images::jpg().'root');
+
+    expect(Artisan::call('analyze', ['input' => '.', '--update-baseline' => true]))->toBe(0)
+        ->and(Artisan::output())->toContain('Baseline updated: 2 files (.glimpse-baseline.json).')
+        ->and(baselineFiles())->toBe([
+            'assets/photo.jpeg' => baselineEntry($nested),
+            'assets\\photo.jpeg' => baselineEntry($root),
+        ]);
+
+    unlink($root);
+
+    expect(Artisan::call('analyze', ['input' => '.', '--update-baseline' => true]))->toBe(0)
+        ->and(baselineFiles())->toBe(['assets/photo.jpeg' => baselineEntry($nested)]);
+});
+
+test('--update-baseline keeps a backslash in the name of the scanned directory', function () {
+    chdirWorkspace();
+    $path = createImage('my\\assets/photo.jpeg', Images::jpg().'padding');
+    createImage('my/assets/photo.jpeg', Images::jpg().'twin');
+
+    expect(Artisan::call('analyze', ['input' => 'my\\assets', '--update-baseline' => true]))->toBe(0)
+        ->and(baselineFiles())->toBe(['my\\assets/photo.jpeg' => baselineEntry($path)]);
+});

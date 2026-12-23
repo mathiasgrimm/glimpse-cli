@@ -8,11 +8,23 @@ use InvalidArgumentException;
  * Path helpers for the working-directory anchor shared by the baseline
  * and the ignore file: glimpse reads both from the directory it is run
  * from, the way composer, phpunit, and phpstan resolve their config, and
- * keys every entry relative to it. All paths are normalized to forward
- * slashes so keys match across platforms.
+ * keys every entry relative to it. Directory separators are normalized to
+ * forward slashes so keys match across platforms.
  */
 final class Paths
 {
+    /**
+     * The path with forward slashes as its directory separators. Only
+     * Windows separates directories with a backslash. Everywhere else a
+     * backslash is an ordinary character in a file name, so replacing it
+     * would name a different file: assets\photo.png is not
+     * assets/photo.png. Every rewrite of separators goes through here.
+     */
+    public static function normalize(string $path, string $separator = DIRECTORY_SEPARATOR): string
+    {
+        return $separator === '\\' ? str_replace('\\', '/', $path) : $path;
+    }
+
     /**
      * The directory whose baseline and ignore file govern this run:
      * always the current working directory. No upward search, so a file
@@ -21,7 +33,7 @@ final class Paths
      */
     public static function root(): string
     {
-        return rtrim(str_replace('\\', '/', (string) getcwd()), '/');
+        return rtrim(self::normalize((string) getcwd()), '/');
     }
 
     /**
@@ -35,8 +47,8 @@ final class Paths
         $real = realpath($dir);
 
         return $real === false
-            ? rtrim(str_replace('\\', '/', $dir), '/')
-            : str_replace('\\', '/', $real);
+            ? rtrim(self::normalize($dir), '/')
+            : self::normalize($real);
     }
 
     /**
@@ -46,8 +58,8 @@ final class Paths
      */
     public static function contains(string $directory, string $path): bool
     {
-        $directory = rtrim(str_replace('\\', '/', $directory), '/');
-        $path = str_replace('\\', '/', $path);
+        $directory = rtrim(self::normalize($directory), '/');
+        $path = self::normalize($path);
 
         return $directory !== '' && str_starts_with($path, $directory.'/');
     }
@@ -61,8 +73,8 @@ final class Paths
      */
     public static function relativePath(string $directory, string $path): string
     {
-        $directory = str_replace('\\', '/', $directory);
-        $path = str_replace('\\', '/', $path);
+        $directory = self::normalize($directory);
+        $path = self::normalize($path);
         $base = rtrim($directory, '/');
 
         if ($base !== '' && ! str_starts_with($path, $base.'/')) {

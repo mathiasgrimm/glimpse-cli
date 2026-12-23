@@ -37,7 +37,8 @@ final class IgnoreFile
 
     /**
      * Whether the path is ignored. The path must be relative to the scan
-     * root, without a leading slash. Directories are matched with a
+     * root, without a leading slash, and separated by forward slashes, as
+     * Paths::relativePath() returns it. Directories are matched with a
      * trailing slash, the way git matches `dir/` patterns.
      */
     public function ignores(string $relativePath, bool $isDirectory = false): bool
@@ -46,12 +47,10 @@ final class IgnoreFile
             return false;
         }
 
-        $path = str_replace('\\', '/', $relativePath);
-
-        if ($isDirectory && ! str_ends_with($path, '/')) {
-            $path .= '/';
+        if ($isDirectory && ! str_ends_with($relativePath, '/')) {
+            $relativePath .= '/';
         }
 
-        return preg_match($this->regex, $path) === 1;
+        return preg_match($this->regex, $relativePath) === 1;
     }
 }

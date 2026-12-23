@@ -427,6 +427,68 @@ describe('--fix', function () {
         Http::assertSentCount(2);
     })->with(['photo.jpeg', 'PHOTO.JPG', '-leading.jpeg', 'nested/space and "quote".jpeg', "newline\nimage.jpeg"]);
 
+    test('optimizes the image it flagged, not the one that differs by a backslash', function (string $flagged, string $other) {
+        $flaggedPath = createImage($flagged, Images::jpg().'flagged');
+        $otherPath = createImage($other, Images::jpg().'other bytes');
+        $flaggedSize = filesize($flaggedPath);
+        $optimized = [];
+
+        Http::fake(function (Request $request) use ($flaggedSize, &$optimized) {
+            if (str_ends_with($request->url(), '/analyze')) {
+                $response = fakeAnalyzeResponse();
+
+                foreach ($response['data'] as &$estimate) {
+                    $estimate['saved_percent'] = $request['size'] === $flaggedSize ? 50 : 0;
+                }
+
+                return Http::response($response);
+            }
+
+            $optimized[] = base64_decode($request['input']['data']);
+
+            return Http::response(fakeTransformResponse());
+        });
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--json' => true]))->toBe(0);
+        $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+
+        expect($report['total'])->toBe(2)
+            ->and(array_column($report['files'], 'file'))->toBe([$flagged])
+            ->and($report['fixed'])->toBe([$flagged])
+            ->and($optimized)->toBe([Images::jpg().'flagged'])
+            ->and(file_get_contents($flaggedPath))->toBe(Images::jpg())
+            ->and(file_get_contents($otherPath))->toBe(Images::jpg().'other bytes');
+    })->with('backslash twins');
+
+    test('leaves a hidden image alone when fixing one that differs by a backslash', function () {
+        fakeAnalyze();
+        fakeTransform('optimize');
+        $found = createImage('assets\\.private.png', Images::jpg().'found');
+        $hidden = createImage('assets/.private.png', Images::jpg().'hidden');
+        writeBaseline();
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true]))->toBe(0)
+            ->and(Artisan::output())->toContain('Wrote ./assets\\.private.png ')
+            ->and(file_get_contents($found))->toBe(Images::jpg())
+            ->and(file_get_contents($hidden))->toBe(Images::jpg().'hidden')
+            ->and(baselineFiles())->toBe(['assets\\.private.png' => baselineEntry($found, 'optimize')]);
+        Http::assertSentCount(2);
+    });
+
+    test('fixes the given image or directory when its own name has a backslash', function (string $input) {
+        fakeAnalyze();
+        fakeTransform('optimize');
+        $path = createImage('my\\assets/photo.jpeg', Images::jpg().'padding');
+        $twin = createImage('my/assets/photo.jpeg', Images::jpg().'twin');
+        writeBaseline();
+
+        expect(Artisan::call('check', ['input' => $input, '--fix' => true]))->toBe(0)
+            ->and(file_get_contents($path))->toBe(Images::jpg())
+            ->and(file_get_contents($twin))->toBe(Images::jpg().'twin')
+            ->and(baselineFiles())->toBe(['my\\assets/photo.jpeg' => baselineEntry($path, 'optimize')]);
+        Http::assertSentCount(2);
+    })->with(['my\\assets', './my\\assets/', 'my\\assets/photo.jpeg']);
+
     test('directory fixes do not read or modify external and ignored symlink targets', function (string $target) {
         fakeAnalyze();
         fakeTransform('optimize');
@@ -1003,28 +1065,26 @@ describe('--skips-from', function () {
         ],
     ]);
 
-    test('refuses two images that share a baseline key, which only matters with the option', function () {
-        fakeAnalyze(bestPercent: 3.2);
-        $nested = createImage('assets/photo.jpeg', Images::jpg().'nested');
-        $root = createImage('assets\\photo.jpeg', Images::jpg().'root');
-        writeBaseline(['assets/photo.jpeg' => baselineEntry($nested, 'optimize')]);
-        $from = writeSkips(['assets/photo.jpeg' => baselineEntry($root, 'skip')]);
-        $before = workspaceFiles();
+    test('keeps only the named one of two images that differ by a backslash', function (string $kept, string $other) {
+        fakeAnalyze();
+        fakeTransform('optimize');
+        $keptPath = createImage($kept, Images::jpg().'keep me');
+        $otherPath = createImage($other, Images::jpg().'padding');
+        $from = writeSkips([$kept => baselineEntry($keptPath, 'skip')]);
 
-        expect(checkWithSkips($from))->toBe(1)
-            ->and(trim(Artisan::output()))->toBe('--skips-from cannot tell two images apart that share the baseline key assets/photo.jpeg. Nothing changed.')
-            ->and(workspaceFiles())->toBe($before);
-        Http::assertNothingSent();
-
-        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--json' => true]))->toBe(0);
+        expect(checkWithSkips($from, ['--json' => true]))->toBe(0);
         $report = checkReport();
 
-        expect($report['total'])->toBe(1)
-            ->and($report['baseline_skipped'])->toBe(1)
-            ->and($report['fixed'])->toBe([])
-            ->and(workspaceFiles())->toBe($before);
-        Http::assertSentCount(1);
-    });
+        expect($report['kept_skips'])->toBe(1)
+            ->and($report['fixed'])->toBe([$other])
+            ->and(file_get_contents($keptPath))->toBe(Images::jpg().'keep me')
+            ->and(file_get_contents($otherPath))->toBe(Images::jpg())
+            ->and(baselineFiles())->toEqual([
+                $kept => baselineEntry($keptPath, 'skip'),
+                $other => baselineEntry($otherPath, 'optimize'),
+            ]);
+        Http::assertSentCount(2);
+    })->with('backslash twins');
 
     test('refuses options and inputs it cannot work with before any request', function (array $arguments, string $message) {
         Http::fake();

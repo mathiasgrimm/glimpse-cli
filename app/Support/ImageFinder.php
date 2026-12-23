@@ -27,13 +27,12 @@ final class ImageFinder
      */
     public function find(string $directory): array
     {
-        $root = rtrim($directory, '/');
         $prefix = Paths::keyPrefix(Paths::root(), $directory);
         $ignore = $prefix === null ? IgnoreFile::none() : IgnoreFile::load(Paths::root());
 
         $files = new RecursiveIteratorIterator(new RecursiveCallbackFilterIterator(
             new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
-            function (SplFileInfo $file) use ($root, $prefix, $ignore): bool {
+            function (SplFileInfo $file) use ($directory, $prefix, $ignore): bool {
                 if (str_starts_with($file->getFilename(), '.')) {
                     return false;
                 }
@@ -46,7 +45,7 @@ final class ImageFinder
                     return false;
                 }
 
-                $relative = $prefix.ltrim(substr($file->getPathname(), strlen($root)), '/\\');
+                $relative = $prefix.Paths::relativePath($directory, $file->getPathname());
 
                 return ! $ignore->ignores($relative, $file->isDir());
             },
