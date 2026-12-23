@@ -1001,7 +1001,7 @@ test('the reusable workflows only run for their event', function (string $file, 
             ." || (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)",
         ['BASE' => '${{ github.event.pull_request.base.ref || github.ref_name }}'],
     ],
-    ['skip-image.yml', "github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'", []],
+    ['skip-image.yml', "github.event_name == 'pull_request_review_comment' && (github.event.comment.body == 'glimpse skip' || (startsWith(github.event.comment.body, 'glimpse skip ') && contains(github.event.comment.body, '<!-- glimpse-skip:')))", []],
 ]);
 
 test('the optimization workflow queues whole runs per destination branch instead of replacing them', function () {
@@ -1116,9 +1116,9 @@ test('the reusable workflows give tokens only to the steps that need them', func
     ['skip-image.yml', [
         'check' => [
             'Check that the commenter can write' => ['github.token'],
-            'Check the request and hash the original image' => ['github.token'],
+            'Check the request and hash the original images' => ['github.token'],
         ],
-        'skip' => ['Restore the image and commit its skip entry' => ['github.token']],
+        'skip' => ['Restore the images and commit their skip entries' => ['github.token']],
         'reply' => ['Reply to the comment' => ['github.token']],
     ]],
     ['check-images.yml', ['check' => ['Check images' => ['secrets.GLIMPSE_TOKEN']]]],
@@ -1179,13 +1179,13 @@ test('the reusable workflows run their steps in a safe order and never past a fa
     ['skip-image.yml', 'check', [
         'Check that the commenter can write',
         'shivammathur/setup-php',
-        'Check the request and hash the original image',
+        'Check the request and hash the original images',
     ], [
         'shivammathur/setup-php' => "steps.commenter.outputs.writer == 'yes'",
-        'Check the request and hash the original image' => "steps.commenter.outputs.writer == 'yes'",
+        'Check the request and hash the original images' => "steps.commenter.outputs.writer == 'yes'",
     ]],
     // No action in the jobs that can write.
-    ['skip-image.yml', 'skip', ['Restore the image and commit its skip entry']],
+    ['skip-image.yml', 'skip', ['Restore the images and commit their skip entries']],
     ['skip-image.yml', 'reply', ['Reply to the comment']],
     ['check-images.yml', 'check', [
         'Refuse pull_request_target',
@@ -1519,6 +1519,8 @@ test('the PR shows the scores of its images and links to Glimpse Compare', funct
 
         <!-- glimpse-source: {$main} -->
 
+        <!-- glimpse-skip-lists: v1 -->
+
         {$block[0]}
 
         MD)
@@ -1823,7 +1825,7 @@ test('no file name can break the text of the PR', function (string $path, string
 
     expect($described['body'])->toContain("| <code>{$shown}</code> | 90.00 | 40.00 dB |")
         // The next run and the page both read the first marker they find.
-        ->and(substr_count($described['body'], '<!--'))->toBe(2)
+        ->and(substr_count($described['body'], '<!--'))->toBe(3)
         ->and(substr_count($described['body'], '<code>'))->toBe(1)
         ->and(html_entity_decode($shown))->toBe($path);
 })->with([
@@ -2533,6 +2535,8 @@ test('the skip workflow ignores every other comment', function (array $event) {
     'another command' => [['github.event.comment.body' => 'glimpse hello']],
     'more than the command' => [['github.event.comment.body' => 'glimpse skip all']],
     'text around the command' => [['github.event.comment.body' => 'Please glimpse skip']],
+    'a list without the command' => [['github.event.comment.body' => 'glimpse skipped <!-- glimpse-skip: v1 a -->']],
+    'a list after other text' => [['github.event.comment.body' => 'Please glimpse skip <!-- glimpse-skip: v1 a -->']],
     'another event' => [['github.event_name' => 'issue_comment']],
 ]);
 
@@ -2546,7 +2550,7 @@ test('the skip workflow ends quietly for everybody who cannot write', function (
     $run->skip('images/a.png', ['github.event.comment.user.login' => 'stranger']);
 
     expect($run->results)->toBe(['check' => 'success', 'skip' => 'skipped', 'reply' => 'skipped'])
-        ->and($run->outputs)->toBe(['writer' => 'no', 'result' => '', 'blob' => '', 'xxh128' => ''])
+        ->and($run->outputs)->toBe(['writer' => 'no', 'result' => '', 'count' => '', 'images' => ''])
         ->and(implode('', $run->logs))->not->toContain('::')
         ->and($run->replies)->toBe([])
         ->and($run->head(PR_BRANCH))->toBe($head);
@@ -2573,7 +2577,7 @@ test('the check job refuses a request that cannot work', function (Closure $chan
     $run->skip($path);
 
     expectRefusal($run, 'check', $head, $reply);
-    expect($run->outputs['blob'].$run->outputs['xxh128'])->toBe('');
+    expect($run->outputs['images'])->toBe('');
 })->with(function () {
     $pull = 'Not skipped: this only works on an open pull request with a branch in this repository.';
     yield 'a closed PR' => [fn (OptimizeRun $run) => $run->pulls[0]['state'] = 'closed', $pull];
@@ -2919,8 +2923,16 @@ test('the skip job does not bring back a branch that somebody deletes at the sam
 test('the skip job takes no other blob and no broken hash from the check job', function (string $output, string $value, string $reply) {
     $run = skipRun();
     $head = $run->head(PR_BRANCH);
-    $other = trim((new Process(['git', 'rev-parse', 'main:README.md'], $this->configHome.'/remote.git'))->mustRun()->getOutput());
-    $run->skip('images/a.png', handover: [$output => str_replace('README', $other, $value)]);
+    $blob = fn (string $file): string => blobOf($run, $file);
+    $image = [
+        'path' => 'images/a.png',
+        'blob' => $blob('main:images/a.png'),
+        'reviewed' => $blob(PR_BRANCH.':images/a.png'),
+        'size' => strlen(wasteful(Images::png())),
+        'xxh128' => hash('xxh128', wasteful(Images::png())),
+    ];
+    $images = [[$output => str_replace('README', $blob('main:README.md'), $value)] + $image];
+    $run->skip('images/a.png', handover: ['images' => $output === 'images' ? $value : base64_encode(gzencode(json_encode($images)))]);
 
     expectRefusal($run, 'skip', $head, $reply);
 })->with([
@@ -2931,7 +2943,150 @@ test('the skip job takes no other blob and no broken hash from the check job', f
     'a short hash' => ['xxh128', str_repeat('a', 31), UNFINISHED],
     'text as hash' => ['xxh128', str_repeat('a', 32)."\n\",", UNFINISHED],
     'a hash in capitals' => ['xxh128', str_repeat('A', 32), UNFINISHED],
+    'nothing' => ['images', '', UNFINISHED],
+    'no images' => ['images', base64_encode(gzencode('[]')), UNFINISHED],
 ]);
+
+/** The id that Git has for a file, such as main:README.md. */
+function blobOf(OptimizeRun $run, string $file): string
+{
+    return trim((new Process(['git', 'rev-parse', $file], test()->configHome.'/remote.git'))->mustRun()->getOutput());
+}
+
+/**
+ * The comment of Glimpse Compare on these images, as they are on the PR branch.
+ *
+ * @param  list<string>  $images
+ * @return array<string, string>
+ */
+function skipList(OptimizeRun $run, array $images, ?Closure $change = null): array
+{
+    $rows = array_map(fn (string $image): array => [$image, blobOf($run, 'main:'.$image), blobOf($run, PR_BRANCH.':'.$image)], $images);
+
+    return ['github.event.comment.body' => 'glimpse skip '.count($rows)." images\n\n<!-- glimpse-skip: v1 ".base64_encode(gzencode(json_encode($change ? $change($rows) : $rows))).' -->'];
+}
+
+/** Ways to write a path that need care in a shell, in Git or in JSON. */
+const ODD_IMAGES = ['images/a.png', "images/new\nline.png", 'images/ü "b" \'c\' $(x) \\.png', '-c.png', ':(glob)*.png'];
+
+test('a list of images becomes one commit', function () {
+    $run = skipRun([...ODD_IMAGES, 'images/keep.png']);
+    $head = $run->head(PR_BRANCH);
+    // The comment itself is on another image, and its commit does not matter.
+    $run->skip('images/keep.png', skipList($run, ODD_IMAGES) + ['github.event.comment.original_commit_id' => str_repeat('b', 40)]);
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->describe($commit, '%P'))->toBe($head)
+        ->and(skipEntries($run))->toEqualCanonicalizing([...array_fill_keys(ODD_IMAGES, 'skip'), 'images/keep.png' => 'optimize'])
+        ->and($run->file($commit, 'images/keep.png')['contents'])->toBe(Images::png())
+        ->and($run->replies)->toBe([['501', "Restored 5 original images in {$commit}. Future checks skip an image until its contents change.\n\n<!-- glimpse-skipped: {$commit} -->"]]);
+    foreach (ODD_IMAGES as $image) {
+        expect($run->file($commit, $image))->toBe(['mode' => '100644', 'contents' => wasteful(Images::png())]);
+    }
+});
+
+test('a list writes the same as one comment per image', function () {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $comment = skipList($run, ['images/b.png', 'images/a.png']);
+    $written = fn (): array => array_map(fn (string $file): array => $run->file(PR_BRANCH, $file), ['.glimpse-baseline.json', 'images/a.png', 'images/b.png']);
+    $run->skip('images/a.png');
+    $run->skip('images/b.png');
+    $single = $written();
+    $run->move(PR_BRANCH, $head);
+    $run->skip('images/a.png', $comment);
+
+    expect($written())->toBe($single)
+        ->and($run->describe(PR_BRANCH, '%P'))->toBe($head);
+});
+
+test('the longest list works', function () {
+    $images = array_map(fn (int $i): string => 'images/'.hash('sha256', (string) $i).'.png', range(1, 500));
+    $run = skipRun($images);
+    $run->skip($images[0], skipList($run, $images));
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and(array_unique(skipEntries($run)))->toBe([$images[array_search(min($images), $images)] => 'skip'])
+        ->and(strlen(base64_decode($run->outputs['images'])))->toBeLessThan(90_000);
+});
+
+test('a list that is done already names the commit without a new one', function () {
+    $run = skipRun();
+    $comment = skipList($run, ['images/a.png']);
+    $run->skip('images/a.png', $comment);
+    $head = $run->head(PR_BRANCH);
+    $run->skip('images/a.png', $comment);
+
+    expect($run->head(PR_BRANCH))->toBe($head)
+        ->and($run->replies[1])->toBe($run->replies[0])
+        ->and($run->replies[1][1])->toStartWith("Restored 1 original image in {$head}.");
+});
+
+test('the rest of a list is still restored when some of it is done', function () {
+    $run = skipRun();
+    $comment = skipList($run, ['images/a.png', 'images/b.png']);
+    $run->skip('images/a.png');
+    $run->skip('images/a.png', $comment);
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results['skip'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->changes($commit))->toBe(['.glimpse-baseline.json', 'images/b.png'])
+        ->and(skipEntries($run))->toBe(['images/a.png' => 'skip', 'images/b.png' => 'skip']);
+});
+
+test('a list changes nothing when one of its images cannot be restored', function (string $job, ?Closure $change, ?Closure $meanwhile, string $reply) {
+    $run = skipRun();
+    $head = '';
+    $run->skip('images/a.png', skipList($run, ['images/a.png', 'images/b.png'], $change), function (OptimizeRun $run) use ($meanwhile, &$head) {
+        $meanwhile && $meanwhile($run);
+        $head = $run->head(PR_BRANCH);
+    });
+
+    expectRefusal($run, $job, $head, $reply);
+    expect($run->replies[0][1])->toEndWith("\n\nNone of the 2 images of this comment was changed.");
+})->with([
+    'another original' => ['check', fn (array $rows) => [$rows[0], [$rows[1][0], str_repeat('a', 40), $rows[1][2]]], null, CHANGED],
+    'another optimized image' => ['skip', fn (array $rows) => [$rows[0], [$rows[1][0], $rows[1][1], str_repeat('a', 40)]], null, CHANGED],
+    'an image that changed since' => ['skip', null, fn (OptimizeRun $run) => $run->commit(['images/b.png' => Images::animatedGif()], PR_BRANCH), CHANGED],
+    'an image that is gone' => ['skip', null, fn (OptimizeRun $run) => $run->commit(['images/b.png' => null], PR_BRANCH), 'Not skipped: the pull request branch has no regular file at this path'],
+    'no original' => ['check', fn (array $rows) => [$rows[0], ['images/c.png', ...array_slice($rows[1], 1)]], null, 'Not skipped: the original commit has no supported image'],
+    'no image' => ['check', fn (array $rows) => [$rows[0], ['README.md', ...array_slice($rows[1], 1)]], null, 'Not skipped: this comment is not on an AVIF'],
+    'a path outside' => ['check', fn (array $rows) => [$rows[0], ['../b.png', ...array_slice($rows[1], 1)]], null, 'Not skipped: this comment is not on an AVIF'],
+    'a line break at the end' => ['check', fn (array $rows) => [$rows[0], ["images/b.png\n", ...array_slice($rows[1], 1)]], null, 'Not skipped: this comment is not on an AVIF'],
+]);
+
+test('the check job refuses what is not a list of images', function (?string $text, ?Closure $change = null) {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $comment = $change ? skipList($run, ['images/a.png'], $change) : ['github.event.comment.body' => "glimpse skip 1 image <!-- glimpse-skip: v1 {$text} -->"];
+    $run->skip('images/a.png', $comment);
+
+    expectRefusal($run, 'check', $head, 'Not skipped: the list of images in this comment is not valid.');
+})->with([
+    'no Base64' => ['a'],
+    'not compressed' => [base64_encode('[]')],
+    'no JSON' => [base64_encode(gzencode('['))],
+    'two lists' => [base64_encode(gzencode('[["a.png"]] [["a.png"]]'))],
+    'an empty list' => [null, fn () => []],
+    'an object' => [null, fn (array $rows) => ['a' => $rows[0]]],
+    'too short a row' => [null, fn (array $rows) => [array_slice($rows[0], 0, 2)]],
+    'no text as path' => [null, fn (array $rows) => [[1, ...array_slice($rows[0], 1)]]],
+    'a zero byte in a path' => [null, fn (array $rows) => [["images/a.png\0.png", ...array_slice($rows[0], 1)]]],
+    'a short id' => [null, fn (array $rows) => [[$rows[0][0], 'abc', $rows[0][2]]]],
+    'an id with a line break' => [null, fn (array $rows) => [[$rows[0][0], $rows[0][1], $rows[0][2]."\n"]]],
+    'the same path twice' => [null, fn (array $rows) => [$rows[0], $rows[0]]],
+    'more than 500 images' => [null, fn (array $rows) => array_map(fn (int $i): array => ["images/{$i}.png", ...array_slice($rows[0], 1)], range(1, 501))],
+    'far too much text' => [null, fn (array $rows) => [[str_repeat('a', 2_000_000).'.png', ...array_slice($rows[0], 1)]]],
+]);
+
+test('a list without a readable version is refused, not taken as one image', function () {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $run->skip('images/a.png', ['github.event.comment.body' => 'glimpse skip 2 images <!-- glimpse-skip: v2 abcd -->']);
+
+    expectRefusal($run, 'check', $head, 'Not skipped: the list of images in this comment is not valid.');
+});
 
 test('writers also get an answer when a job breaks', function (string $fails, array $results) {
     $run = skipRun();

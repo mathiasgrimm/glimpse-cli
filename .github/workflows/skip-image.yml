@@ -1,3 +1,8 @@
+# A comment `glimpse skip` on an image of an optimization PR restores the
+# original. Glimpse Compare comments `glimpse skip 3 images` with a hidden list:
+# <!-- glimpse-skip: v1 BASE64(GZIP(JSON)) -->, with rows of the path and the Git
+# blobs of the original and of the optimized image. Then all of them are restored
+# in one commit, or none. The reply names that commit in a hidden line.
 name: Skip an image
 
 on:
@@ -9,7 +14,7 @@ jobs:
   # Checks the comment before it takes a place in the queue, with a token that
   # can only read.
   check:
-    if: github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'
+    if: github.event_name == 'pull_request_review_comment' && (github.event.comment.body == 'glimpse skip' || (startsWith(github.event.comment.body, 'glimpse skip ') && contains(github.event.comment.body, '<!-- glimpse-skip:')))
     permissions:
       contents: read
       pull-requests: read
@@ -18,8 +23,9 @@ jobs:
     outputs:
       writer: ${{ steps.commenter.outputs.writer }}
       result: ${{ steps.original.outputs.result }}
-      blob: ${{ steps.original.outputs.blob }}
-      xxh128: ${{ steps.original.outputs.xxh128 }}
+      # Only for a list.
+      count: ${{ steps.original.outputs.count }}
+      images: ${{ steps.original.outputs.images }}
     steps:
       # For anybody else the run ends here, without an error and without a reply.
       - name: Check that the commenter can write
@@ -46,14 +52,16 @@ jobs:
           tools: none
           coverage: none
 
-      - name: Check the request and hash the original image
+      - name: Check the request and hash the original images
         id: original
         if: steps.commenter.outputs.writer == 'yes'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
+          BODY: ${{ github.event.comment.body }}
           IMAGE: ${{ github.event.comment.path }}
+          REVIEWED: ${{ github.event.comment.original_commit_id }}
         run: |
           # The first argument is a result that the reply job knows.
           refuse() {
@@ -61,14 +69,39 @@ jobs:
             echo "::error::$2"
             exit 1
           }
+          # Prints "<mode> <object>" for a path in a commit, or nothing.
+          entry() {
+            git --literal-pathspecs ls-tree --format='%(objectmode) %(objectname)' "$1" -- "$2"
+          }
+          # Rows of the path, the original and the optimized image. The value of
+          # the output has to fit into one environment variable, so 500 at most.
+          rows="$RUNNER_TEMP/rows.json"
+          list=$(jq -rn 'env.BODY | capture("<!-- glimpse-skip: v1 (?<list>[A-Za-z0-9+/=]+) -->").list')
+          if [[ "$BODY" != *'<!-- glimpse-skip:'* ]]; then
+            jq -n '[[env.IMAGE, null, null]]' > "$rows"
+          elif base64 -d <<< "$list" | gzip -dc | head -c 1000000 | jq -s '
+            def row: type == "array" and length == 3 and (.[0] | type == "string" and (contains("\u0000") | not)) and all(.[1:][]; type == "string" and test("^[0-9a-f]{40}\\z"));
+            if length == 1 and (.[0] | type == "array" and length > 0 and length <= 500 and all(.[]; row) and (map(.[0]) | unique | length) == length) then .[0] else error("not a list of images") end
+          ' > "$rows"; then
+            echo "count=$(jq length "$rows")" >> "$GITHUB_OUTPUT"
+          else
+            refuse list 'The list of images in the comment is not valid.'
+          fi
+
           pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
           if ! jq -e '.state == "open" and .head.repo.full_name == env.GITHUB_REPOSITORY' <<< "$pull" > /dev/null; then
             refuse pull 'The PR is not open, or its branch is not in this repository.'
           fi
+          paths=() blobs=() reviewed=()
+          while IFS= read -r -d '' path && IFS= read -r -d '' old && IFS= read -r -d '' new; do
+            paths+=("$path") blobs+=("$old") reviewed+=("$new")
+          done < <(jq -j '.[][] | (. // "") + "\u0000"' "$rows")
           shopt -s nocasematch
-          if [[ "/$IMAGE/" =~ /(\.|\.\.|\.git)?/ || ! "$IMAGE" =~ \.(avif|webp|png|jpe?g|gif)$ ]]; then
-            refuse path 'The comment is not on an image inside the repository.'
-          fi
+          for path in "${paths[@]}"; do
+            if [[ "/$path/" =~ /(\.|\.\.|\.git)?/ || ! "$path" =~ \.(avif|webp|png|jpe?g|gif)$ ]]; then
+              refuse path 'The comment is not on an image inside the repository.'
+            fi
+          done
           shopt -u nocasematch
           source=$(jq -r '.body // "" | capture("<!-- glimpse-source: (?<sha>[0-9a-f]{40}) -->").sha' <<< "$pull")
           if [[ -z "$source" ]]; then
@@ -80,20 +113,43 @@ jobs:
           git config credential.helper '!gh auth git-credential'
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           git fetch --quiet --depth=1 --filter=blob:none origin "$source"
-          original=$(git --literal-pathspecs ls-tree --format='%(objectmode) %(objectname)' "$source" -- "$IMAGE")
-          if [[ "$original" != 100644\ * && "$original" != 100755\ * ]]; then
-            refuse original 'The original commit has no regular file with this path.'
+          for i in "${!paths[@]}"; do
+            original=$(entry "$source" "${paths[i]}")
+            if [[ "$original" != 100644\ * && "$original" != 100755\ * ]]; then
+              refuse original 'The original commit has no regular file with this path.'
+            fi
+            if [[ -n "${blobs[i]}" && "${blobs[i]}" != "${original#* }" ]]; then
+              refuse changed 'The original image is not the one in the list.'
+            fi
+            blobs[i]=${original#* }
+          done
+          # All in one request. Without this, Git asks for each one.
+          printf '%s\n' "${blobs[@]}" | sort -u | git fetch --quiet --no-tags --no-write-fetch-head --filter=blob:none --stdin origin
+          # A single comment names the commit that the reviewer saw. One that is
+          # gone counts as another image, which the next job refuses.
+          if [[ -z "${reviewed[0]}" ]] && git fetch --quiet --depth=1 --filter=blob:none origin "$REVIEWED"; then
+            seen=$(entry "$REVIEWED" "$IMAGE")
+            reviewed[0]=${seen#* }
           fi
-          blob=${original#* }
-          git cat-file blob "$blob" > "$RUNNER_TEMP/original"
-          type=$(file --brief --mime-type - < "$RUNNER_TEMP/original")
-          case "$type" in
-            image/avif | image/webp | image/png | image/jpeg | image/gif) ;;
-            *) refuse original 'The original file is not a supported image.' ;;
-          esac
-          xxh128=$(php -r 'echo hash_file("xxh128", $argv[1]);' "$RUNNER_TEMP/original")
-          echo "blob=$blob" >> "$GITHUB_OUTPUT"
-          echo "xxh128=$xxh128" >> "$GITHUB_OUTPUT"
+
+          files=()
+          for blob in "${blobs[@]}"; do
+            file="$RUNNER_TEMP/original-$blob"
+            git cat-file blob "$blob" > "$file"
+            case "$(file --brief --mime-type - < "$file")" in
+              image/avif | image/webp | image/png | image/jpeg | image/gif) ;;
+              *) refuse original 'The original file is not a supported image.' ;;
+            esac
+            files+=("$file")
+          done
+          php -r 'foreach (array_slice($argv, 1) as $file) { echo filesize($file), " ", hash_file("xxh128", $file), "\n"; }' -- "${files[@]}" > "$RUNNER_TEMP/hashes"
+          printf '%s\n' "${blobs[@]}" > "$RUNNER_TEMP/blobs"
+          printf '%s\n' "${reviewed[@]}" > "$RUNNER_TEMP/reviewed"
+          images=$(jq -c --rawfile hashes "$RUNNER_TEMP/hashes" --rawfile blobs "$RUNNER_TEMP/blobs" --rawfile reviewed "$RUNNER_TEMP/reviewed" '
+            [map(.[0]), ($blobs | split("\n")[:-1]), ($reviewed | split("\n")[:-1]), ($hashes | split("\n")[:-1] | map(split(" ")))]
+            | transpose | map({path: .[0], blob: .[1], reviewed: .[2], size: (.[3][0] | tonumber), xxh128: .[3][1]})
+          ' "$rows" | gzip -c | base64 | tr -d '\n')
+          echo "images=$images" >> "$GITHUB_OUTPUT"
 
   # Can write, so it runs no action, no CLI and nothing from the repository. It
   # may have waited for a long time, so it reads the current state itself.
@@ -113,19 +169,17 @@ jobs:
     timeout-minutes: 10
     outputs:
       result: ${{ steps.commit.outputs.result }}
+      commit: ${{ steps.commit.outputs.commit }}
     steps:
       # Works on Git objects only. Without a work tree, no symlink, filter or
       # hook of the repository can change what is written, or where.
-      - name: Restore the image and commit its skip entry
+      - name: Restore the images and commit their skip entries
         id: commit
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
-          IMAGE: ${{ github.event.comment.path }}
-          REVIEWED: ${{ github.event.comment.original_commit_id }}
-          BLOB: ${{ needs.check.outputs.blob }}
-          XXH128: ${{ needs.check.outputs.xxh128 }}
+          IMAGES: ${{ needs.check.outputs.images }}
           # The same text as in the CLI, which writes it on every update.
           README: |-
             Images already handled by glimpse: check and analyze skip a file while its size and xxh128 content hash still match its entry.
@@ -145,10 +199,18 @@ jobs:
           is_file() {
             [[ "$1" == 100644\ * || "$1" == 100755\ * ]]
           }
-          if [[ ! "$BLOB" =~ ^[0-9a-f]{40}$ || ! "$XXH128" =~ ^[0-9a-f]{32}$ ]]; then
-            echo '::error::The check job handed over no valid blob and hash.'
+          images="$RUNNER_TEMP/images.json"
+          if ! base64 -d <<< "$IMAGES" | gzip -dc | jq -s '
+            def image: (.path | type == "string") and (.blob | type == "string" and test("^[0-9a-f]{40}\\z")) and (.xxh128 | type == "string" and test("^[0-9a-f]{32}\\z")) and (.size | type == "number") and (.reviewed | type == "string");
+            if length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; image)) then .[0] else error("not a list of images") end
+          ' > "$images"; then
+            echo '::error::The check job handed over no valid images.'
             exit 1
           fi
+          paths=() blobs=() reviewed=()
+          while IFS= read -r -d '' path && IFS= read -r -d '' blob && IFS= read -r -d '' seen; do
+            paths+=("$path") blobs+=("$blob") reviewed+=("$seen")
+          done < <(jq -j '.[] | (.path, .blob, .reviewed) + "\u0000"' "$images")
 
           # Git asks gh for the token of this step, so nothing stores it.
           git init --quiet
@@ -175,14 +237,17 @@ jobs:
               refuse history 'The original commit is not in the history of both branches.'
             fi
 
-            original=$(entry "$source" "$IMAGE")
-            if ! is_file "$original" || [[ "${original#* }" != "$BLOB" ]]; then
-              refuse changed 'The original image is not the one that was checked.'
-            fi
-            current=$(entry "$head" "$IMAGE")
-            if ! is_file "$current"; then
-              refuse file 'The PR branch has no regular file with this path.'
-            fi
+            current=()
+            for i in "${!paths[@]}"; do
+              original=$(entry "$source" "${paths[i]}")
+              if ! is_file "$original" || [[ "${original#* }" != "${blobs[i]}" ]]; then
+                refuse changed 'The original image is not the one that was checked.'
+              fi
+              current[i]=$(entry "$head" "${paths[i]}")
+              if ! is_file "${current[i]}"; then
+                refuse file 'The PR branch has no regular file with this path.'
+              fi
+            done
 
             baseline=$(entry "$head" .glimpse-baseline.json)
             : > "$old"
@@ -192,32 +257,38 @@ jobs:
               fi
               git cat-file blob "${baseline#* }" > "$old"
             fi
-            size=$(git cat-file -s "$BLOB")
             # Accepts and writes the same as the CLI. An empty file has no entries.
-            if ! iconv -f UTF-8 -t UTF-8 "$old" > /dev/null || ! jq -s -a --indent 4 --argjson size "$size" '
+            if ! iconv -f UTF-8 -t UTF-8 "$old" > /dev/null || ! jq -s -a --indent 4 --slurpfile images "$images" '
               def valid: type == "object" and (.size | type == "number" and (tojson | test("^(0|-?[1-9][0-9]{0,17})$"))) and (.xxh128 | type == "string") and (.via | type == "string");
               (if length == 0 then {} elif length == 1 then .[0].files else null end | if . == [] then {} else . end) as $files
               | if ($files | type) != "object" or any($files | to_entries[]; (.key | test("^(0|-?[1-9][0-9]*)$")) or (.value | valid | not)) then error("not in the format of Glimpse") else . end
-              | $files + {(env.IMAGE): {size: $size, xxh128: env.XXH128, via: "skip"}}
+              | $files + ($images[0] | map({(.path): {size, xxh128, via: "skip"}}) | add)
               | {_readme: (env.README | split("\n")), files: (map_values({size, xxh128, via}) | to_entries | sort_by(.key) | from_entries)}
             ' "$old" > "$new"; then
               refuse baseline 'The baseline is not in the format of Glimpse.'
             fi
 
-            if [[ "${current#* }" == "$BLOB" ]] && jq -ne --slurpfile old "$old" --slurpfile new "$new" '($old[0].files | objects)[env.IMAGE] == $new[0].files[env.IMAGE]' > /dev/null; then
-              echo 'The image is already skipped.'
+            changes="$RUNNER_TEMP/changes"
+            : > "$changes"
+            for i in "${!paths[@]}"; do
+              if [[ "${current[i]#* }" == "${blobs[i]}" ]] && ENTRY="${paths[i]}" jq -ne --slurpfile old "$old" --slurpfile new "$new" '($old[0].files | objects)[env.ENTRY] == $new[0].files[env.ENTRY]' > /dev/null; then
+                continue
+              fi
+              # Other commits do not matter, only whether the reviewer saw this image.
+              if [[ "${reviewed[i]}" != "${current[i]#* }" ]]; then
+                refuse changed 'The image changed since the comment.'
+              fi
+              printf '%s %s\t%s\0' "${current[i]%% *}" "${blobs[i]}" "${paths[i]}" >> "$changes"
+            done
+            if [[ ! -s "$changes" ]]; then
+              echo 'Already skipped.'
+              echo "commit=$head" >> "$GITHUB_OUTPUT"
               echo 'result=done' >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
-            # Other commits do not matter, only whether the reviewer saw this
-            # image. A commit that is gone counts as another image.
-            if ! git fetch --quiet origin "$REVIEWED" || ! reviewed=$(entry "$REVIEWED" "$IMAGE") || [[ "${reviewed#* }" != "${current#* }" ]]; then
-              refuse changed 'The image changed since the comment.'
-            fi
-
             git read-tree "$head"
-            git update-index --cacheinfo "${current%% *},$BLOB,$IMAGE"
+            git update-index -z --index-info < "$changes"
             blob=$(git hash-object -w --no-filters "$new")
             baseline=${baseline:-100644 }
             git update-index --add --cacheinfo "${baseline%% *},$blob,.glimpse-baseline.json"
@@ -226,6 +297,7 @@ jobs:
             commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree -p "$head" -m 'Skip image optimization' "$tree")
             # The lease refuses the push if anyone changed the branch since it was read.
             if git push --quiet --force-with-lease="refs/heads/$branch:$head" origin "$commit:refs/heads/$branch"; then
+              echo "commit=$commit" >> "$GITHUB_OUTPUT"
               echo 'result=done' >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -251,10 +323,13 @@ jobs:
           # GitHub accepts replies only to the first comment of a thread.
           THREAD: ${{ github.event.comment.in_reply_to_id || github.event.comment.id }}
           RESULT: ${{ needs.skip.outputs.result || needs.check.outputs.result }}
+          COUNT: ${{ needs.check.outputs.count }}
+          COMMIT: ${{ needs.skip.outputs.commit }}
         run: |
           case "$RESULT" in
             done) body='Restored the original image and recorded `via: "skip"` in the baseline. Future checks skip it until its contents change.' ;;
             pull) body='Not skipped: this only works on an open pull request with a branch in this repository.' ;;
+            list) body='Not skipped: the list of images in this comment is not valid. Use `glimpse skip` on each image.' ;;
             path) body='Not skipped: this comment is not on an AVIF, WebP, PNG, JPEG or GIF file. Comment on the image itself.' ;;
             marker) body='Not skipped: the description of this pull request does not name the commit with the original images. Restore its `glimpse-source` line, or use `glimpse skip` on your machine.' ;;
             original) body='Not skipped: the original commit has no supported image at this path. Use `glimpse skip` on your machine with a commit that has it.' ;;
@@ -265,6 +340,15 @@ jobs:
             push) body='Not skipped: the pull request branch did not accept the commit, because it kept changing or because a rule protects it. Check the rules of the branch, then comment again.' ;;
             *) body='This did not finish. Comment again, and look at the log of the workflow run if it keeps failing.' ;;
           esac
+          if [[ "$RESULT" == done && "$COUNT" =~ ^[0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            what="$COUNT original images"
+            if [[ "$COUNT" == 1 ]]; then
+              what='1 original image'
+            fi
+            body="Restored $what in $COMMIT. Future checks skip an image until its contents change."$'\n\n'"<!-- glimpse-skipped: $COMMIT -->"
+          elif [[ -n "$RESULT" && "$COUNT" =~ ^[0-9]+$ && "$COUNT" != 1 ]]; then
+            body+=$'\n\n'"None of the $COUNT images of this comment was changed."
+          fi
           # The answer of GitHub contains text of users, so it stays out of the log.
           gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/comments/$THREAD/replies" -f body="$body" > /dev/null ||
             echo '::warning::Could not reply to the comment.'
