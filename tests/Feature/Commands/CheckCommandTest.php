@@ -202,6 +202,50 @@ test('checks a single file by its basename', function () {
         ->and($output)->toContain('1 of 1 image needs optimization');
 });
 
+test('a bare file name is checked like the same path with a directory', function (array $options, ?float $percent, int $exitCode) {
+    chdirWorkspace();
+    Http::preventStrayRequests();
+    fakeAnalyze($percent);
+    fakeTransform('optimize');
+    $results = [];
+
+    foreach (['./photo.jpeg', 'photo.jpeg'] as $input) {
+        $path = createImage('photo.jpeg', Images::jpg().'padding');
+        $entry = baselineEntry($path);
+        // Neither file applies to an image that is named explicitly.
+        writeBaseline(['photo.jpeg' => $entry]);
+        file_put_contents(workspace().'/.glimpseignore', "*.jpeg\n");
+
+        expect(Artisan::call('check', ['input' => $input] + $options))->toBe($exitCode);
+        $results[] = [Artisan::output(), file_get_contents($path), baselineFiles(), scandir(workspace())];
+    }
+
+    expect($results[1])->toBe($results[0])
+        ->and($results[1][0])->toContain(isset($options['--json']) ? '"total":1' : '1 image')
+        ->and($results[1][1])->toBe(Images::jpg().(isset($options['--fix']) ? '' : 'padding'))
+        ->and($results[1][3])->toBe(['.', '..', '.glimpse-baseline.json', '.glimpseignore', 'photo.jpeg']);
+})->with([
+    'over the threshold' => [[], null, 1],
+    'within the threshold' => [[], 2.9, 0],
+    '--json' => [['--json' => true], null, 1],
+    '--fix' => [['--fix' => true], null, 0],
+    '--fix --json' => [['--fix' => true, '--json' => true], null, 0],
+]);
+
+test('a bare file name is refused with --skips-from like any other single file', function () {
+    chdirWorkspace();
+    Http::fake();
+    $path = createImage('photo.png');
+    writeBaseline(['photo.png' => baselineEntry($path, 'skip')], workspace().'/branch');
+
+    $this->artisan('check', ['input' => 'photo.png', '--fix' => true, '--skips-from' => 'branch/.glimpse-baseline.json'])
+        ->expectsOutputToContain('--skips-from requires the input to be the current working directory or a directory inside it.')
+        ->assertExitCode(1);
+
+    expect(file_get_contents($path))->toBe(Images::png());
+    Http::assertNothingSent();
+});
+
 test('fails cleanly when the path does not exist', function () {
     fakeAnalyze();
     $this->artisan('check', ['input' => '/nope/missing.jpg'])

@@ -281,7 +281,11 @@ class CheckCommand extends GlimpseCommand
         }
 
         if (is_file($input)) {
-            return [dirname($input), [$input]];
+            $dir = dirname($input);
+
+            // A bare name carries no directory, so it gets the one that
+            // dirname() reports: every path must lie inside the scan root.
+            return [$dir, [$dir === '.' ? './'.basename($input) : $input]];
         }
 
         throw new ApiException("File not found: {$input}");

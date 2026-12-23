@@ -29,6 +29,17 @@ test('derives the payload from the local file and uploads no bytes', function ()
     });
 });
 
+test('a bare file name is analyzed like the same path with a directory', function (array $options) {
+    chdirWorkspace();
+    createImage('photo.png');
+
+    expect(Artisan::call('analyze', ['input' => './photo.png'] + $options))->toBe(0);
+    $expected = Artisan::output();
+
+    expect(Artisan::call('analyze', ['input' => 'photo.png'] + $options))->toBe(0)
+        ->and(Artisan::output())->toBe($expected);
+})->with(['table' => [[]], '--json' => [['--json' => true]]]);
+
 test('sends the frame count for an animated source', function () {
     $this->artisan('analyze', ['input' => createImage('spinner.gif', Images::animatedGif())])
         ->assertExitCode(0);
