@@ -1,0 +1,73 @@
+name: Check images
+
+on:
+  workflow_call:
+    inputs:
+      threshold:
+        description: Optional minimum estimated saving percentage. Omit to use the CLI default.
+        type: string
+        required: false
+        default: ''
+    secrets:
+      GLIMPSE_TOKEN:
+        description: Optional personal Glimpse token for higher limits.
+        required: false
+
+permissions: {}
+
+jobs:
+  # Changes nothing, so its token can only read.
+  check:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up PHP
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+        with:
+          php-version: '8.5'
+          tools: none
+          coverage: none
+
+      # The CLI comes from the commit of this workflow file, so pinning the
+      # workflow pins the CLI too.
+      - name: Fetch the CLI of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: .glimpse-workflow
+          sparse-checkout: builds/glimpse
+          sparse-checkout-cone-mode: false
+
+      # Leave nothing in the workspace: it becomes the checkout that is scanned.
+      - name: Move the CLI out of the workspace
+        shell: bash
+        run: |
+          if [[ ! -f .glimpse-workflow/builds/glimpse ]]; then
+            echo '::error::The commit of this workflow has no builds/glimpse.'
+            exit 1
+          fi
+          mv .glimpse-workflow/builds/glimpse "$RUNNER_TEMP/glimpse"
+          rm -rf .glimpse-workflow
+
+      # Without a ref, so a pull request is checked as GitHub merges it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check images
+        shell: bash
+        env:
+          # Optional. Without it, for example on pull requests from forks, the
+          # CLI uses its built-in public token with shared limits.
+          GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }}
+          GLIMPSE_THRESHOLD: ${{ inputs.threshold }}
+        run: |
+          args=(check .)
+          if [[ -n "$GLIMPSE_THRESHOLD" ]]; then
+            args+=(--threshold="$GLIMPSE_THRESHOLD")
+          fi
+          php "$RUNNER_TEMP/glimpse" "${args[@]}"

@@ -84,6 +84,10 @@ class InitCommand extends Command
      * built-in public token, which supports image commands with shared
      * rate limits. A repository's own secret
      * gives higher limits.
+     *
+     * cpx installs the newest CLI, so a pin here would pin nothing. The
+     * reusable check-images.yml solves that, but init can only pin a release
+     * that has the file: call it from here one release later.
      */
     public const WORKFLOW_TEMPLATE = <<<'YAML'
         name: Glimpse

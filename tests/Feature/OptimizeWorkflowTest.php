@@ -998,6 +998,7 @@ test('the reusable workflows give tokens only to the steps that need them', func
         'skip' => ['Restore the image and commit its skip entry' => ['github.token']],
         'reply' => ['Reply to the comment' => ['github.token']],
     ]],
+    ['check-images.yml', ['check' => ['Check images' => ['secrets.GLIMPSE_TOKEN']]]],
 ]);
 
 test('the reusable workflows run their steps in a safe order and never past a failure', function (string $file, string $name, array $order, array $conditions = []) {
@@ -1061,12 +1062,19 @@ test('the reusable workflows run their steps in a safe order and never past a fa
     // No action in the jobs that can write.
     ['skip-image.yml', 'skip', ['Restore the image and commit its skip entry']],
     ['skip-image.yml', 'reply', ['Reply to the comment']],
+    ['check-images.yml', 'check', [
+        'shivammathur/setup-php',
+        'actions/checkout',
+        'Move the CLI out of the workspace',
+        'actions/checkout',
+        'Check images',
+    ]],
 ]);
 
 test('the reusable workflows set up PHP 8.5 without any tools', function (string $file) {
     expect(workflowStep(workflow($file), 'shivammathur/setup-php')['with'])
         ->toBeMapping(['php-version' => '8.5', 'tools' => 'none', 'coverage' => 'none']);
-})->with(['optimize-images.yml', 'skip-image.yml']);
+})->with(['optimize-images.yml', 'skip-image.yml', 'check-images.yml']);
 
 test('the reusable workflows download no CLI and only mention cpx in the PR body', function (string $file) {
     // People still run this command from the PR body on their own machines.
@@ -1077,10 +1085,10 @@ test('the reusable workflows download no CLI and only mention cpx in the PR body
     foreach (['cpx', 'composer', '--quality=85'] as $text) {
         expect(strtolower($yaml))->not->toContain($text);
     }
-})->with(['optimize-images.yml', 'skip-image.yml']);
+})->with(['optimize-images.yml', 'skip-image.yml', 'check-images.yml']);
 
-test('the optimization workflow fetches only the CLI, from its own commit and without keeping the token', function () {
-    expect(workflowCheckouts('optimize-images.yml')['cli'])->toBeMapping([
+test('the reusable workflows fetch only the CLI, from their own commit and without keeping the token', function (string $file) {
+    expect(workflowCheckouts($file)['cli'])->toBeMapping([
         'repository' => '${{ job.workflow_repository }}',
         'ref' => '${{ job.workflow_sha }}',
         'persist-credentials' => false,
@@ -1088,11 +1096,11 @@ test('the optimization workflow fetches only the CLI, from its own commit and wi
         'sparse-checkout' => 'builds/glimpse',
         'sparse-checkout-cone-mode' => false,
     ])->and(base_path('builds/glimpse'))->toBeFile();
-});
+})->with(['optimize-images.yml', 'check-images.yml']);
 
-test('the optimization workflow moves the CLI out of the workspace and fails without it', function (bool $present) {
+test('the reusable workflows move the CLI out of the workspace and fail without it', function (string $file, bool $present) {
     chdirWorkspace();
-    $checkout = workspace().'/'.workflowCheckouts('optimize-images.yml')['cli']['path'];
+    $checkout = workspace().'/'.workflowCheckouts($file)['cli']['path'];
     mkdir($checkout.'/.git', 0755, true);
     file_put_contents($checkout.'/.git/config', '');
     if ($present) {
@@ -1102,7 +1110,7 @@ test('the optimization workflow moves the CLI out of the workspace and fails wit
     $temp = $this->configHome.'/runner temp';
     mkdir($temp);
 
-    $step = workflowStep(workflow('optimize-images.yml'), 'Move the CLI out of the workspace');
+    $step = workflowStep(workflow($file), 'Move the CLI out of the workspace');
     $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), ['RUNNER_TEMP' => $temp]);
     $process->run();
 
@@ -1115,7 +1123,7 @@ test('the optimization workflow moves the CLI out of the workspace and fails wit
         expect($process->getOutput())->toContain('::error::The commit of this workflow has no builds/glimpse.')
             ->and(file_exists($temp.'/glimpse'))->toBeFalse();
     }
-})->with(['present' => true, 'missing' => false]);
+})->with(['optimize-images.yml', 'check-images.yml'])->with(['present' => true, 'missing' => false]);
 
 test('the optimization workflow checks out the destination branch without keeping the token', function () {
     $checkout = [
@@ -1213,6 +1221,67 @@ test('the optimization workflow runs check --fix and preserves its exit status',
         ->toBe(['arguments' => $expected, 'token' => 'personal-token'])
         ->and(file_exists(workspace().'/unsafe'))->toBeFalse();
 })->with([0, 1, 2])->with([['', ''], ['', '0'], ['85', '25.5'], ['85; touch unsafe', '10']]);
+
+test('the reusable check workflow is one job that can only read', function () {
+    $workflow = workflow('check-images.yml');
+
+    expect(array_keys($workflow['on']))->toBe(['workflow_call'])
+        ->and($workflow)->not->toHaveKey('concurrency')
+        ->and($workflow)->not->toHaveKey('env')
+        ->and($workflow['permissions'])->toBe([])
+        ->and(array_keys($workflow['jobs']))->toBe(['check']);
+
+    $job = workflowJob($workflow);
+    unset($job['steps']);
+    expect($job)->toBeMapping([
+        'permissions' => ['contents' => 'read'],
+        'runs-on' => 'ubuntu-latest',
+        'timeout-minutes' => 30,
+    ]);
+});
+
+test('the reusable check workflow checks out what GitHub chose for the event, without keeping the token', function () {
+    // For a pull request that is the merge with its base, so there is no ref.
+    expect(workflowCheckouts('check-images.yml')['caller'])->toBe(['persist-credentials' => false]);
+});
+
+test('the reusable check workflow describes its optional threshold and token like the optimization workflow', function () {
+    $call = workflow('check-images.yml')['on']['workflow_call'];
+    $optimize = workflow('optimize-images.yml')['on']['workflow_call'];
+
+    expect($call['inputs'])->toBe(['threshold' => $optimize['inputs']['threshold']])
+        ->and($call['secrets'])->toBe($optimize['secrets']);
+});
+
+test('the reusable check workflow runs check and preserves its exit status', function (int $status, string $threshold, string $token) {
+    chdirWorkspace();
+    $step = workflowStep(workflow('check-images.yml'), 'Check images');
+    $env = array_map(fn (string $value): string => resolveExpressions($value, [
+        'secrets.GLIMPSE_TOKEN' => $token,
+        'inputs.threshold' => $threshold,
+    ]), $step['env']);
+
+    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), $env + runnerWithCli(base_path('tests/Fixtures/WorkflowGlimpse.php')) + [
+        'WORKFLOW_CALLS' => $this->configHome.'/calls',
+        'WORKFLOW_STATUS' => (string) $status,
+    ]);
+    $process->run();
+
+    expect($process->getExitCode())->toBe($status, $process->getErrorOutput())
+        ->and(json_decode(file_get_contents($this->configHome.'/calls'), true))->toBe([
+            'arguments' => ['check', '.', ...($threshold === '' ? [] : ['--threshold='.$threshold])],
+            'token' => $token,
+        ])
+        ->and(array_diff(scandir(workspace()), ['.', '..']))->toBe([]);
+})->with([0, 1, 2])->with([
+    'no threshold' => '',
+    'zero' => '0',
+    'a number' => '25.5',
+    'a command' => '10; touch unsafe',
+    'a substitution' => '$(touch unsafe)`touch unsafe`',
+    'quotes' => '"; touch unsafe; "',
+    'more options' => '10 --fix *',
+])->with(['with the secret' => 'personal-token', 'without the secret' => '']);
 
 /**
  * A repository with an image that can be optimized, and one that the baseline
@@ -1665,12 +1734,25 @@ test('the publish job writes only what the CLI can read', function (string $sear
         ->and($run->results['publish'])->toBe('success', implode("\n", $run->logs))
         ->and($run->published['.glimpse-baseline.json']['contents'])->toBe($honest);
 })->with([
-    'size 70.0' => ['"size": 70,', '"size": 70.0,'],
-    'size 7e1' => ['"size": 70,', '"size": 7e1,'],
     'an extra key at the top' => ['"files": {', '"extra": "text", "files": {'],
     'an extra key in an entry' => ['"size": 70,', '"size": 70, "extra": {"a": null},'],
     'another layout' => ['    ', ' '],
 ]);
+
+test('the publish job accepts every size that the CLI accepts, as long as its entry does not change', function (int $size) {
+    $run = optimizeRun();
+    $files = json_decode(baselineOf(['images/done.png' => [Images::png(), 'optimize']]), true)['files'];
+    $files['images/old.png'] = ['size' => $size, 'xxh128' => 'a', 'via' => 'skip'];
+    $run->commit(['.glimpse-baseline.json' => json_encode(['files' => $files])]);
+    $run->process();
+    // The real class of the CLI wrote this file.
+    $honest = file_get_contents($run->artifactBaseline());
+    $run->publish();
+
+    expect($honest)->toContain('"size": '.$size.',')
+        ->and($run->results['publish'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->published['.glimpse-baseline.json']['contents'])->toBe($honest);
+})->with([0, -5, 999999999999999999, -999999999999999999]);
 
 test('the publish job repairs broken text in the _readme', function (string $text) {
     $run = optimizeRun();
@@ -1707,7 +1789,14 @@ test('the publish job refuses values that the CLI does not write', function (str
         ->and($run->published)->toBeNull();
 })->with([
     'size 70.5' => ['/"size": 70/', '"size": 70.5', 'is not in the format of Glimpse.'],
-    'a negative size' => ['/"size": 70/', '"size": -70', 'is not in the format of Glimpse.'],
+    'size 1.5' => ['/"size": 70/', '"size": 1.5', 'is not in the format of Glimpse.'],
+    'size 70.0' => ['/"size": 70/', '"size": 70.0', 'is not in the format of Glimpse.'],
+    'size 7e1' => ['/"size": 70/', '"size": 7e1', 'is not in the format of Glimpse.'],
+    'size -0' => ['/"size": 70/', '"size": -0', 'is not in the format of Glimpse.'],
+    'a size in text' => ['/"size": 70/', '"size": "1"', 'is not in the format of Glimpse.'],
+    'a size of 19 digits' => ['/"size": 70/', '"size": 1000000000000000000', 'is not in the format of Glimpse.'],
+    'a negative size of 19 digits' => ['/"size": 70/', '"size": -1000000000000000000', 'is not in the format of Glimpse.'],
+    'a negative size in a changed entry' => ['/"size": 70/', '"size": -70', 'has an entry that does not match a tracked image.'],
     'a lone surrogate in a key' => ['/photo\.png/', '\\uDC00.png', 'has an entry that does not match a tracked image.'],
     'invalid UTF-8 in a key' => ['/photo\.png/', "\xFF.png", 'has an entry that does not match a tracked image.'],
     'a _readme of text' => ['/"_readme": \[[^]]*\]/', '"_readme": "text"', 'has an unknown _readme.'],
