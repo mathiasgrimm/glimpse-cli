@@ -282,6 +282,7 @@ final class OptimizeRun
     if (is_file($run['reviews'])) {
         $run['botReviews'] = json_decode(file_get_contents($run['reviews']), true);
     }
+    $changed = fn (): array => array_filter(explode("\0", $git('diff', '--name-only', '-z', 'main...automation/glimpse-main')));
     $answer = function (array $reviews, array $data) use ($run, $operation): never {
         file_put_contents($run['reviews'], json_encode($reviews));
         // GitHub did it, but the answer got lost.
@@ -329,13 +330,14 @@ final class OptimizeRun
             }
         }
     } elseif ($call === 'repos/owner/repo/pulls/7/files?per_page=100') {
-        foreach (array_filter(explode("\0", $git('diff', '--name-only', '-z', 'main...automation/glimpse-main'))) as $file) {
+        // In the order of GitHub, which is not that of the alphabet here.
+        foreach (array_reverse($changed()) as $file) {
             echo json_encode([['filename' => $file, 'sha' => $git('rev-parse', 'automation/glimpse-main:'.$file)]]);
             if (! isset($paginate)) {
                 break;
             }
         }
-    } elseif (preg_match('~^repos/owner/repo/pulls/7/reviews/(\d+)/dismissals$~', $call, $match) && $method === 'PUT' && $fields['event'] === 'DISMISS') {
+    } elseif (preg_match('~^repos/owner/repo/pulls/7/reviews/(\d+)/dismissals$~', $call, $match) && $method === 'PUT' && $fields['event'] === 'DISMISS' && $fields['message'] !== '') {
         file_put_contents($run['dismissed'], $match[1]."\n", FILE_APPEND);
     } elseif ($call === 'graphql') {
         if ([$fields['owner'], $fields['name']] !== ['owner', 'repo']) {
@@ -367,7 +369,7 @@ final class OptimizeRun
         file_put_contents($run['body'], $fields['body']);
         echo '{"number":7}';
     } elseif ($call === 'repos/owner/repo/pulls/7' && $run['pulls'] !== []) {
-        echo json_encode($run['pulls'][0]);
+        echo json_encode($run['pulls'][0] + ['changed_files' => count($changed())]);
     } elseif (preg_match('~^repos/owner/repo/pulls/7/comments/(\d+)/replies$~', $call, $match) && $method === 'POST') {
         file_put_contents($run['replies'], json_encode([$match[1], $fields['body']])."\n", FILE_APPEND);
         echo "The answer of GitHub\n";
@@ -1568,8 +1570,8 @@ test('the PR shows the scores of its images and links to Glimpse Compare', funct
     $calls = count($run->calls('gh'));
     $run->link();
     expect($run->pulls[0]['body'])->toBe($linked)
-        // It only reads the description and the comments.
-        ->and($run->calls('gh'))->toHaveCount($calls + 2);
+        // It only reads the approvals, the description and the comments.
+        ->and($run->calls('gh'))->toHaveCount($calls + 3);
 
     // The next run still finds what it needs in this text.
     expect($run->run()->results)->toBe(['process' => 'success', 'publish' => 'skipped']);
@@ -1616,10 +1618,10 @@ test('an image that Git changes on its way into a commit has no scores', functio
 /** What Glimpse Compare puts into an approval of these images. */
 function approvalOf(OptimizeRun $run, array $images): string
 {
-    sort($images);
+    rsort($images);
     $lines = array_map(fn (string $image): string => blobOf($run, PR_BRANCH.':'.$image).' '.$image."\n", $images);
 
-    return "Approved in Glimpse Compare.\n\n<!-- glimpse-approved: v1 ".hash('sha256', implode('', $lines)).' -->';
+    return "Approved 2 images in Glimpse Compare.\n\n<!-- glimpse-approved: v1 ".hash('sha256', implode('', $lines)).' -->';
 }
 
 test('an approval of other images is dismissed', function () {
@@ -1635,6 +1637,8 @@ test('an approval of other images is dismissed', function () {
         12 => ['state' => 'APPROVED', 'body' => str_replace('v1 ', 'v1 0', $approval)],
         13 => ['state' => 'CHANGES_REQUESTED', 'body' => $approval],
         14 => ['state' => 'APPROVED', 'body' => $approval],
+        15 => ['state' => 'APPROVED', 'body' => '> '.str_replace("\n", "\n> ", $approval)."\n\nStill true"],
+        16 => ['state' => 'APPROVED', 'body' => $approval."\n\n".$approval],
     ];
     $states = fn (): array => array_column($run->approvals, 'state');
     $before = $states();
@@ -1652,13 +1656,26 @@ test('an approval of other images is dismissed', function () {
     $run->images[$odd] = Images::png()."\0";
     $run->run()->link();
     expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
-        ->and($states())->toBe(['DISMISSED', 'APPROVED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
+        ->and($states())->toBe(['DISMISSED', 'APPROVED', 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'APPROVED', 'APPROVED']);
+});
+
+test('an approval is dismissed when GitHub does not list all files', function () {
+    $run = optimizeRun();
+    $run->run();
+    $run->approvals = [10 => ['state' => 'APPROVED', 'body' => approvalOf($run, ['images/photo.png'])]];
+    $run->link();
+    expect($run->approvals[10]['state'])->toBe('APPROVED');
+
+    $run->pulls[0]['changed_files'] = 3001;
+    $run->link();
+    expect($run->results['link'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->approvals[10]['state'])->toBe('DISMISSED');
 });
 
 test('the run fails when an outdated approval stays', function (string $fails) {
     $run = optimizeRun();
     $run->run();
-    $run->approvals = [10 => ['state' => 'APPROVED', 'body' => '<!-- glimpse-approved: v1 '.str_repeat('a', 64).' -->']];
+    $run->approvals = [10 => ['state' => 'APPROVED', 'body' => "Approved 1 image.\n\n<!-- glimpse-approved: v1 ".str_repeat('a', 64).' -->']];
     $run->ghFails = $fails;
     $run->link();
 

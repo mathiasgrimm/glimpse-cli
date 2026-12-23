@@ -544,7 +544,8 @@ jobs:
     steps:
       # An approval from Glimpse Compare names the images that somebody saw. On
       # GitHub it stays valid when a run replaces them. An error here makes the
-      # run fail, because then somebody has to look.
+      # run fail, because then somebody has to look. A later `glimpse skip` only
+      # takes an image out, so everything that is left was still approved.
       - name: Dismiss approvals of other images
         shell: bash
         env:
@@ -553,13 +554,17 @@ jobs:
         run: |
           pull="repos/$GITHUB_REPOSITORY/pulls/$PULL"
           gh api --paginate "$pull/reviews?per_page=100" |
-            jq -r '.[] | select(.state == "APPROVED") | "\(.id) \(.body // "" | capture("<!-- glimpse-approved: v1 (?<images>[0-9a-f]{64}) -->").images)"' > "$RUNNER_TEMP/approvals"
+            jq -r '.[] | select(.state == "APPROVED") | "\(.id) \(.body // "" | capture("\\AApproved [^\n]+\n\n<!-- glimpse-approved: v1 (?<images>[0-9a-f]{64}) -->\\s*\\z").images)"' > "$RUNNER_TEMP/approvals"
           if [[ ! -s "$RUNNER_TEMP/approvals" ]]; then
             exit 0
           fi
-          # The page builds the same text from the same list.
-          images=$(gh api --paginate "$pull/files?per_page=100" |
-            jq -j '.[] | select(.filename != ".glimpse-baseline.json") | "\(.sha) \(.filename)\n"' | sha256sum | cut -d ' ' -f 1)
+          # The page builds the same text from the same list. GitHub cuts a very
+          # long list short, and then nobody knows whether the rest is the same.
+          gh api --paginate "$pull/files?per_page=100" | jq -s 'add // []' > "$RUNNER_TEMP/files"
+          images=$(jq -j '.[] | select(.filename != ".glimpse-baseline.json") | "\(.sha) \(.filename)\n"' "$RUNNER_TEMP/files" | sha256sum | cut -d ' ' -f 1)
+          if [[ $(gh api "$pull" | jq .changed_files) != $(jq length "$RUNNER_TEMP/files") ]]; then
+            images=unknown
+          fi
           while read -r id approved; do
             if [[ "$approved" != "$images" ]]; then
               gh api --method PUT "$pull/reviews/$id/dismissals" -f event=DISMISS -f message='The images changed after this approval. Look at the new ones in Glimpse Compare.' > /dev/null
