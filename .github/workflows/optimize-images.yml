@@ -165,7 +165,7 @@ jobs:
           if [[ ! -e .glimpse-baseline.json ]]; then
             echo '{"files":{}}' > .glimpse-baseline.json
           fi
-          args=(check . --fix)
+          args=(check . --fix --report="$RUNNER_TEMP/scores.json")
           if [[ -f "$RUNNER_TEMP/open-pr-baseline.json" ]]; then
             args+=(--skips-from="$RUNNER_TEMP/open-pr-baseline.json")
           fi
@@ -192,6 +192,9 @@ jobs:
             cp -- "$path" "$RUNNER_TEMP/handover/${hash%% *}"
             changed=true
           done < "$RUNNER_TEMP/changed"
+          if [[ "$changed" == true ]]; then
+            cp "$RUNNER_TEMP/scores.json" "$RUNNER_TEMP/handover/scores.json"
+          fi
 
           baseline=$(git status --porcelain -- .glimpse-baseline.json)
           if [[ -n "$baseline" ]]; then
@@ -224,6 +227,8 @@ jobs:
       pull-requests: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      pull: ${{ steps.pull.outputs.pull-request-number }}
     steps:
       # With some history, because the branch may have moved in the meantime.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -272,6 +277,7 @@ jobs:
           received="$RUNNER_TEMP/received"
           applied=0
           : > "$RUNNER_TEMP/sizes"
+          : > "$RUNNER_TEMP/applied"
           git --icase-pathspecs ls-files -s -z -- '*.avif' '*.webp' '*.png' '*.jpg' '*.jpeg' '*.gif' > "$RUNNER_TEMP/tracked"
           while IFS= read -r -d '' entry; do
             # Each entry is "<mode> <blob> <stage><tab><path>".
@@ -299,15 +305,20 @@ jobs:
               if ! git --literal-pathspecs diff --quiet "$SHA" HEAD -- "$path"; then
                 refuse "$name changed on the destination branch in the meantime. Re-run all jobs."
               fi
+              blob=${entry#* }
+              before=$(sha256sum < "$path")
+              after=$(sha256sum < "$file")
               # Copy the bytes only, so that the file keeps its mode.
               cat "$file" > "$path"
+              new_blob=$(git hash-object -- "$path")
+              printf '%s %s %s %s %d %d %s\0' "${before%% *}" "${after%% *}" "${blob%% *}" "$new_blob" "$size" "$new_size" "$path" >> "$RUNNER_TEMP/applied"
               size=$new_size
               applied=$((applied + 1))
             fi
             printf '%d %s\0' "$size" "$path" >> "$RUNNER_TEMP/sizes"
           done < "$RUNNER_TEMP/tracked"
 
-          count=$(find "$received" -mindepth 1 ! -path "$received/baseline.json" | wc -l)
+          count=$(find "$received" -mindepth 1 ! -path "$received/baseline.json" ! -path "$received/scores.json" | wc -l)
           if (( count != applied )); then
             refuse 'Received a file that belongs to no tracked image.'
           fi
@@ -350,6 +361,110 @@ jobs:
           # through no function, because that would round the largest ones.
           jq -a --indent 4 '{_readme, files: (.files | map_values({size, xxh128, via}))} | del(._readme | nulls)' "$received" > .glimpse-baseline.json
 
+      # The scores only inform, so without them the PR opens anyway. They come
+      # from the other job: use numbers only, and only for the exact bytes that
+      # were applied above. File names can hold anything, so they are encoded.
+      - name: Describe the images
+        shell: bash
+        env:
+          SHA: ${{ steps.original.outputs.sha }}
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const { gzipSync } = require('zlib');
+          const temp = process.env.RUNNER_TEMP;
+          // GitHub allows 65536 characters. The next job adds a link.
+          const BODY_LIMIT = 60000;
+          const BLOCK_LIMIT = 26000;
+          const ROW_LIMIT = 500;
+
+          const number = (value, low, high) => typeof value === 'number' && value >= low && value <= high ? Math.round(value * 100) / 100 : null;
+          const scores = new Map();
+          const applied = `${temp}/applied`;
+          const lines = fs.existsSync(applied) ? fs.readFileSync(applied, 'utf8').split('\0').slice(0, -1) : [];
+          if (lines.length > 0) {
+            try {
+              const report = `${temp}/received/scores.json`;
+              if (!fs.lstatSync(report).isFile()) {
+                throw new Error('not a file');
+              }
+              for (const { before, after, ssimulacra2, psnr } of JSON.parse(fs.readFileSync(report, 'utf8')).images) {
+                scores.set(`${before} ${after}`, [number(ssimulacra2, -10000, 100), number(psnr, 0, 1000)]);
+              }
+            } catch {
+              console.log('::warning::The quality scores could not be read, so the PR does not show them all.');
+            }
+          }
+
+          const images = lines.map((line) => {
+            const [, before, after, blob, newBlob, size, newSize, path] = line.match(/^(\w+) (\w+) (\w+) (\w+) (\d+) (\d+) ([^]*)$/);
+            const [score, psnr] = scores.get(`${before} ${after}`) ?? [null, null];
+            return { path, blob, newBlob, size: Number(size), newSize: Number(newSize), score, psnr };
+          });
+          // The images to look at first: without a score, then the lowest.
+          images.sort((a, b) => (a.score ?? -Infinity) - (b.score ?? -Infinity) || (a.path < b.path ? -1 : 1));
+
+          const bytes = (size) => size < 1024 ? `${size} B` : size < 1024 ** 2 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1024 ** 2).toFixed(1)} MB`;
+          const saved = (size, newSize) => `${((size - newSize) / size * 100).toFixed(1)}%`;
+          const count = (total, one, many) => `${total} ${total === 1 ? one : many}`;
+          const name = (path) => {
+            const letters = [...path];
+            const shown = letters.length > 100 ? ['.', '.', '.', ...letters.slice(-97)] : letters;
+            return `<code>${shown.map((letter) => /[A-Za-z0-9./-]/.test(letter) ? letter : `&#${letter.codePointAt(0)};`).join('')}</code>`;
+          };
+
+          const before = ['Optimize images reported by Glimpse, keeping their formats and filenames.'];
+          const after = [
+            'To keep an original image, add an inline comment on that file: `glimpse skip`.\n'
+              + 'Users with write access can do this. The workflow restores the original and updates this PR.\n'
+              + 'Future checks skip that image until its contents change.',
+            "Or run from the repository root on this PR's branch:\n"
+              + `\`cpx mathiasgrimm/glimpse-cli skip path/to/image.png --from=${process.env.SHA}\`\n`
+              + 'Then commit the image and `.glimpse-baseline.json` together.',
+            `<!-- glimpse-source: ${process.env.SHA} -->`,
+          ];
+
+          const scored = images.filter(({ score, psnr }) => score !== null || psnr !== null);
+          for (let kept = scored.length; kept > 0; kept = Math.floor(kept * 0.9)) {
+            const rows = scored.slice(0, kept).map(({ blob, newBlob, score, psnr }) => [newBlob.slice(0, 16), blob.slice(0, 16), score, psnr]);
+            const block = gzipSync(JSON.stringify(rows)).toString('base64');
+            if (block.length <= BLOCK_LIMIT) {
+              after.push(`<!-- glimpse-scores: v1 ${block} -->`);
+              break;
+            }
+          }
+
+          if (images.length > 0) {
+            const total = (key) => images.reduce((sum, image) => sum + image[key], 0);
+            const known = images.filter(({ score }) => score !== null);
+            const summary = [`**${count(images.length, 'image', 'images')}, ${bytes(total('size') - total('newSize'))} smaller (${saved(total('size'), total('newSize'))}).**`];
+            if (known.length > 0) {
+              const [low, high] = [known[0].score.toFixed(2), known.at(-1).score.toFixed(2)];
+              summary.push(low === high ? `SSIMULACRA2 score: ${low}.` : `SSIMULACRA2 scores: ${low} to ${high}.`);
+            }
+            if (known.length < images.length) {
+              summary.push(`${count(images.length - known.length, 'image has', 'images have')} no SSIMULACRA2 score.`);
+            }
+            before.push(summary.join(' '));
+
+            const rows = images.map(({ path, size, newSize, score, psnr }) => `| ${name(path)} | ${score?.toFixed(2) ?? '-'} | ${psnr === null ? (score === 100 ? 'no loss' : '-') : `${psnr.toFixed(2)} dB`} | ${bytes(size)} | ${bytes(newSize)} | ${saved(size, newSize)} |`);
+            const head = '| Image | SSIMULACRA2 | PSNR | Before | After | Saved |\n| --- | ---: | ---: | ---: | ---: | ---: |';
+            const note = 'Lowest scores first. Both scores compare the new image with the original, and higher is closer. The highest SSIMULACRA2 score is 100.';
+            let room = BODY_LIMIT - [...before, head, note, ...after].join('\n\n').length - 100;
+            let shown = 0;
+            while (shown < Math.min(rows.length, ROW_LIMIT) && (room -= rows[shown].length + 1) >= 0) {
+              shown++;
+            }
+            before.push([head, ...rows.slice(0, shown)].join('\n'));
+            if (shown < rows.length) {
+              before.push(`And ${count(rows.length - shown, 'more image', 'more images')}.`);
+            }
+            before.push(note);
+          }
+
+          fs.writeFileSync(`${temp}/body.md`, `${[...before, ...after].join('\n\n')}\n`);
+          JS
+
       # The PR step replaces the branch. A skip added since it was read would be lost.
       - name: Verify that the PR branch did not move
         shell: bash
@@ -369,6 +484,7 @@ jobs:
       # In Settings → Actions → General → Workflow permissions, enable
       # "Allow GitHub Actions to create and approve pull requests".
       - name: Open or update the optimization PR
+        id: pull
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -376,16 +492,28 @@ jobs:
           branch: automation/glimpse-${{ env.BASE }}
           title: Optimize images
           commit-message: Optimize images
-          body: |
-            Optimize images reported by Glimpse, keeping their formats and filenames.
-
-            To keep an original image, add an inline comment on that file: `glimpse skip`.
-            Users with write access can do this. The workflow restores the original and updates this PR.
-            Future checks skip that image until its contents change.
-
-            Or run from the repository root on this PR's branch:
-            `cpx mathiasgrimm/glimpse-cli skip path/to/image.png --from=${{ steps.original.outputs.sha }}`
-            Then commit the image and `.glimpse-baseline.json` together.
-
-            <!-- glimpse-source: ${{ steps.original.outputs.sha }} -->
+          body-path: ${{ runner.temp }}/body.md
           delete-branch: true
+
+  # Adds what needs the number of the PR. When it fails, it can be repeated on
+  # its own, without optimizing again.
+  link:
+    needs: publish
+    if: needs.publish.outputs.pull != ''
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Link to Glimpse Compare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ needs.publish.outputs.pull }}
+        run: |
+          body=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PULL" | jq -er '.body')
+          url="https://glimpseimg.com/compare#$GITHUB_REPOSITORY/pull/$PULL"
+          if [[ "$body" != *"]($url)"* ]]; then
+            link="**[Compare the images before and after in Glimpse Compare]($url)**"
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PULL" -f body="$link"$'\n\n'"$body" > /dev/null
+          fi

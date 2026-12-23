@@ -42,7 +42,7 @@ function workflow(string $file): array
 function workflowJob(array $workflow, ?string $name = null): array
 {
     $names = array_keys($workflow['jobs']);
-    expect($names)->toBeIn([['process', 'publish'], ['check', 'skip', 'reply'], [$names[0]]]);
+    expect($names)->toBeIn([['process', 'publish', 'link'], ['check', 'skip', 'reply'], [$names[0]]]);
 
     return $workflow['jobs'][$name ?? $names[0]];
 }
@@ -194,6 +194,9 @@ final class OptimizeRun
     /** @var array<string, string> What the CLI finds to optimize, by path. */
     public array $images = [];
 
+    /** @var array<string, array{float|null, float|null}> The SSIMULACRA2 and PSNR that the CLI reports, by path. */
+    public array $scores = [];
+
     public int $cliStatus = 0;
 
     /** The gh call that fails, by a part of its arguments. */
@@ -228,6 +231,9 @@ final class OptimizeRun
 
     /** @var array<string, mixed> The event that starts the workflow. */
     public array $event;
+
+    /** The number of the PR that the publish job opened. */
+    private string $pull = '';
 
     private int $run = 0;
 
@@ -282,6 +288,9 @@ final class OptimizeRun
         echo $git('cat-file', 'blob', $match[1]);
     } elseif (preg_match('~^repos/owner/repo/collaborators/(.+)/permission$~', $call, $match) && isset($run['permissions'][$match[1]])) {
         echo json_encode(['permission' => $run['permissions'][$match[1]]]);
+    } elseif ($call === 'repos/owner/repo/pulls/7' && ($method ?? '') === 'PATCH') {
+        file_put_contents($run['body'], $fields['body']);
+        echo '{"number":7}';
     } elseif ($call === 'repos/owner/repo/pulls/7' && $run['pulls'] !== []) {
         echo json_encode($run['pulls'][0]);
     } elseif (preg_match('~^repos/owner/repo/pulls/7/comments/(\d+)/replies$~', $call, $match) && $method === 'POST') {
@@ -330,16 +339,28 @@ final class OptimizeRun
         }
         unset($baseline);
     }
+    $report = ['version' => 1, 'images' => []];
     foreach ($images as $path => $contents) {
         if (BaselineFile::load($root)->skips($path, $root.'/'.$path)) {
             continue;
         }
+        [$ssimulacra2, $psnr] = $run['scores'][$path] ?? [null, null];
+        $report['images'][] = [
+            'file' => $path,
+            'before' => hash_file('sha256', $root.'/'.$path),
+            'after' => hash('sha256', $contents),
+            'ssimulacra2' => $ssimulacra2,
+            'psnr' => $psnr,
+        ];
         file_put_contents($root.'/'.$path, $contents);
         if (is_file($root.'/'.BaselineFile::FILENAME)) {
             $baseline = BaselineFile::load($root, forUpdate: true);
             $baseline->record($path, $root.'/'.$path, 'optimize');
             $baseline->save($root);
         }
+    }
+    foreach (preg_grep('/^--report=/', $argv) as $option) {
+        file_put_contents(substr($option, 9), json_encode($report));
     }
     PHP;
 
@@ -613,9 +634,26 @@ final class OptimizeRun
             }
         }
 
-        $this->job('optimize-images.yml', 'publish', $needs);
+        $this->pull = $this->job('optimize-images.yml', 'publish', $needs)['pull'] ?? '';
 
         return $this;
+    }
+
+    /** The last job of the optimization workflow, which run() leaves out. A repeated job starts on a new machine. */
+    public function link(): self
+    {
+        if (is_dir($this->directory('link'))) {
+            rename($this->directory('link'), $this->directory('link '.uniqid()));
+        }
+        $this->job('optimize-images.yml', 'link', ['needs.publish.outputs.pull' => $this->pull]);
+
+        return $this;
+    }
+
+    /** What the last run says about its images. */
+    public function received(string $file): string
+    {
+        return $this->directory('artifact').'/'.$file;
     }
 
     /**
@@ -655,7 +693,7 @@ final class OptimizeRun
         $success = true;
         foreach ($job['steps'] as $step) {
             // Without a value, as on GitHub, when the step was skipped.
-            preg_match_all('/steps\.(\w+)\.outputs\.\w+/', json_encode($step), $outputs, PREG_SET_ORDER);
+            preg_match_all('/steps\.(\w+)\.outputs\.[\w-]+/', json_encode($step), $outputs, PREG_SET_ORDER);
             foreach ($outputs as [$output, $id]) {
                 expect(array_column($job['steps'], 'id'))->toContain($id);
                 $context[$output] ??= '';
@@ -666,7 +704,9 @@ final class OptimizeRun
             $resolve = fn (array $values): array => array_map(fn (mixed $value): mixed => is_string($value) ? resolveExpressions($value, $context) : $value, $values);
             $id = workflowStepId($step);
             if (isset($step['uses'])) {
-                $this->action($id, $resolve($step['with'] ?? []), $workspace);
+                foreach ($this->action($id, $resolve($step['with'] ?? []), $workspace) as $output => $value) {
+                    $context["steps.{$step['id']}.outputs.{$output}"] = $value;
+                }
 
                 continue;
             }
@@ -683,6 +723,8 @@ final class OptimizeRun
                 'cliStatus' => $this->cliStatus,
                 'permissions' => $this->permissions,
                 'replies' => $temp.'/replies',
+                'body' => $temp.'/new-body',
+                'scores' => $this->scores,
             ], JSON_THROW_ON_ERROR));
             file_put_contents($this->root.'/before-push', implode('', array_map(fn (string $line): string => $line."\n", $this->beforePush)));
             $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', $temp.'/script.sh'], $workspace, $resolve($step['env'] ?? []) + $env + [
@@ -706,6 +748,10 @@ final class OptimizeRun
             if (is_file($temp.'/replies')) {
                 array_push($this->replies, ...array_map(fn (string $line): array => json_decode($line, true), file($temp.'/replies')));
                 unlink($temp.'/replies');
+            }
+            if (is_file($temp.'/new-body')) {
+                $this->pulls[0]['body'] = file_get_contents($temp.'/new-body');
+                unlink($temp.'/new-body');
             }
             foreach (file($temp.'/output', FILE_IGNORE_NEW_LINES) as $line) {
                 [$output, $value] = explode('=', $line, 2);
@@ -749,8 +795,11 @@ final class OptimizeRun
         return (bool) eval("return {$code};");
     }
 
-    /** @param array<string, mixed> $with */
-    private function action(string $id, array $with, string $workspace): void
+    /**
+     * @param  array<string, mixed>  $with
+     * @return array<string, string> The outputs of the action that a workflow uses.
+     */
+    private function action(string $id, array $with, string $workspace): array
     {
         if ($id === 'actions/checkout' && isset($with['path'])) {
             mkdir($workspace.'/'.$with['path'].'/builds', 0755, true);
@@ -764,9 +813,13 @@ final class OptimizeRun
             (new Process(['cp', '-R', $this->directory('artifact'), $with['path']]))->mustRun();
         } elseif ($id === 'peter-evans/create-pull-request') {
             $this->pullRequest($with, $workspace);
+
+            return $this->published === [] ? [] : ['pull-request-number' => '7'];
         } else {
             expect($id)->toBe('shivammathur/setup-php');
         }
+
+        return [];
     }
 
     /**
@@ -795,7 +848,7 @@ final class OptimizeRun
         }
         $this->git(['commit', '--quiet', '--message='.$with['commit-message']], $workspace);
         $this->git(['push', '--quiet', '--force', 'origin', 'HEAD:refs/heads/'.$with['branch']], $workspace);
-        $this->openPull('', ['body' => $with['body'], 'head' => ['ref' => $with['branch']], 'base' => ['ref' => $with['base']]]);
+        $this->openPull('', ['body' => file_get_contents($with['body-path']), 'head' => ['ref' => $with['branch']], 'base' => ['ref' => $with['base']]]);
     }
 
     /** @param list<string> $arguments */
@@ -950,12 +1003,13 @@ test('both workflows use the same group for a destination branch with every even
         ->and(resolveExpressions($skip, githubEvent('pull_request_review_comment', $branch)))->toBe('glimpse-optimize-'.$branch);
 })->with(['main', 'release/1.x']);
 
-test('only the publish job of the optimization workflow can write', function () {
+test('only the publish job of the optimization workflow can write to the repository', function () {
     $workflow = workflow('optimize-images.yml');
 
     expect($workflow['permissions'])->toBe([])
         ->and(workflowJob($workflow, 'process')['permissions'])->toBeMapping(['contents' => 'read', 'pull-requests' => 'read'])
-        ->and(workflowJob($workflow, 'publish')['permissions'])->toBeMapping(['contents' => 'write', 'pull-requests' => 'write']);
+        ->and(workflowJob($workflow, 'publish')['permissions'])->toBeMapping(['contents' => 'write', 'pull-requests' => 'write'])
+        ->and(workflowJob($workflow, 'link')['permissions'])->toBe(['pull-requests' => 'write']);
 });
 
 test('each job of the skip workflow has only the permissions it needs', function () {
@@ -990,6 +1044,7 @@ test('the reusable workflows give tokens only to the steps that need them', func
             'Verify that the PR branch did not move' => ['github.token'],
             'peter-evans/create-pull-request' => ['secrets.GITHUB_TOKEN'],
         ],
+        'link' => ['Link to Glimpse Compare' => ['github.token']],
     ]],
     ['skip-image.yml', [
         'check' => [
@@ -1045,6 +1100,7 @@ test('the reusable workflows run their steps in a safe order and never past a fa
         'actions/download-artifact',
         'Verify and apply the images',
         'Verify and apply the baseline',
+        'Describe the images',
         'Verify that the PR branch did not move',
         'peter-evans/create-pull-request',
     ], [
@@ -1052,6 +1108,7 @@ test('the reusable workflows run their steps in a safe order and never past a fa
         'Verify and apply the images' => "needs.process.outputs.changed == 'true'",
         'Verify and apply the baseline' => "needs.process.outputs.changed == 'true'",
     ]],
+    ['optimize-images.yml', 'link', ['Link to Glimpse Compare']],
     ['skip-image.yml', 'check', [
         'Check that the commenter can write',
         'shivammathur/setup-php',
@@ -1155,20 +1212,7 @@ test('the optimization workflow publishes to its own branch against the destinat
         'branch' => 'automation/glimpse-${{ env.BASE }}',
         'title' => 'Optimize images',
         'commit-message' => 'Optimize images',
-        'body' => <<<'MD'
-            Optimize images reported by Glimpse, keeping their formats and filenames.
-
-            To keep an original image, add an inline comment on that file: `glimpse skip`.
-            Users with write access can do this. The workflow restores the original and updates this PR.
-            Future checks skip that image until its contents change.
-
-            Or run from the repository root on this PR's branch:
-            `cpx mathiasgrimm/glimpse-cli skip path/to/image.png --from=${{ steps.original.outputs.sha }}`
-            Then commit the image and `.glimpse-baseline.json` together.
-
-            <!-- glimpse-source: ${{ steps.original.outputs.sha }} -->
-
-            MD,
+        'body-path' => '${{ runner.temp }}/body.md',
         'delete-branch' => true,
     ]);
 });
@@ -1209,7 +1253,7 @@ test('the optimization workflow runs check --fix and preserves its exit status',
     ]);
     $process->run();
 
-    $expected = ['check', '.', '--fix'];
+    $expected = ['check', '.', '--fix', '--report='.$this->configHome.'/runner temp/scores.json'];
     if ($threshold !== '') {
         $expected[] = '--threshold='.$threshold;
     }
@@ -1331,7 +1375,7 @@ test('the optimization workflow publishes only the optimized images and the base
     $run->run();
 
     expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'])
-        ->and($run->artifactFiles())->toEqualCanonicalizing([hash('sha256', 'images/photo.png'), 'baseline.json'])
+        ->and($run->artifactFiles())->toEqualCanonicalizing([hash('sha256', 'images/photo.png'), 'baseline.json', 'scores.json'])
         ->and(array_keys($run->published))->toBe(['.glimpse-baseline.json', 'images/photo.png'])
         ->and($run->published['images/photo.png'])->toBe(['mode' => '100644', 'contents' => Images::png()])
         ->and(json_decode($run->published['.glimpse-baseline.json']['contents'], true)['files'])
@@ -1339,8 +1383,226 @@ test('the optimization workflow publishes only the optimized images and the base
         ->and($run->pulls[0]['body'])->toContain("<!-- glimpse-source: {$main} -->", "--from={$main}`")
         // Each job uses its own token, and the CLI sees none of GitHub.
         ->and($run->calls('gh'))->toBe([['gh', 'graphql', 'process-token'], ['gh', 'graphql', 'publish-token']])
-        ->and($run->calls('cli'))->toBe([['cli', ['check', '.', '--fix'], 'personal-token', false]]);
+        ->and($run->calls('cli'))->toBe([['cli', ['check', '.', '--fix', '--report='.$run->directory('process/temp').'/scores.json'], 'personal-token', false]]);
 });
+
+/**
+ * Run the step that writes the text of the PR, for the given images: their
+ * path, sizes, and what the report says about them.
+ *
+ * @param  list<array{path: string, size?: int, newSize?: int, score?: mixed, psnr?: mixed}>  $images
+ * @return array{body: string, log: string, scores: list<array{string, string, float|int|null, float|int|null}>|null}
+ */
+function describeImages(array $images, ?Closure $change = null): array
+{
+    $temp = test()->configHome.'/temp '.uniqid();
+    mkdir($temp.'/received', 0755, true);
+    $applied = '';
+    $report = [];
+    foreach ($images as $i => $image) {
+        $before = hash('sha256', "before {$i}");
+        $after = hash('sha256', "after {$i}");
+        $applied .= implode(' ', [$before, $after, sha1("before {$i}"), sha1("after {$i}"), $image['size'] ?? 2048, $image['newSize'] ?? 1024, $image['path']])."\0";
+        $report[] = ['file' => $image['path'], 'before' => $before, 'after' => $after, 'ssimulacra2' => $image['score'] ?? null, 'psnr' => $image['psnr'] ?? null];
+    }
+    file_put_contents($temp.'/applied', $applied);
+    file_put_contents($temp.'/received/scores.json', json_encode(['version' => 1, 'images' => $report]));
+    $change && $change($temp.'/received/scores.json');
+
+    $step = workflowStep(workflow('optimize-images.yml'), 'Describe the images', 'publish');
+    $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', $step['run']], null, ['RUNNER_TEMP' => $temp, 'SHA' => str_repeat('d', 40)]);
+    $process->mustRun();
+    $body = file_get_contents($temp.'/body.md');
+    $block = preg_match('/^<!-- glimpse-scores: v1 ([A-Za-z0-9+\/=]+) -->$/m', $body, $match) ? $match[1] : null;
+
+    return ['body' => $body, 'log' => $process->getOutput(), 'scores' => $block === null ? null : json_decode(gzdecode(base64_decode($block)), true)];
+}
+
+test('the PR shows the scores of its images and links to Glimpse Compare', function () {
+    $run = optimizeRun();
+    $main = $run->head('main');
+    $run->scores = ['images/photo.png' => [91.236, 43.7]];
+    $run->run();
+    $size = strlen(wasteful(Images::png()));
+    $newSize = strlen(Images::png());
+    $saved = sprintf('%.1f%%', ($size - $newSize) / $size * 100);
+    $blob = fn (string $contents): string => substr(sha1('blob '.strlen($contents)."\0".$contents), 0, 16);
+    $body = $run->pulls[0]['body'];
+    preg_match('/<!-- glimpse-scores: v1 (\S+) -->/', $body, $block);
+
+    expect($body)->toBe(<<<MD
+        Optimize images reported by Glimpse, keeping their formats and filenames.
+
+        **1 image, 100 B smaller ({$saved}).** SSIMULACRA2 score: 91.24.
+
+        | Image | SSIMULACRA2 | PSNR | Before | After | Saved |
+        | --- | ---: | ---: | ---: | ---: | ---: |
+        | <code>images/photo.png</code> | 91.24 | 43.70 dB | {$size} B | {$newSize} B | {$saved} |
+
+        Lowest scores first. Both scores compare the new image with the original, and higher is closer. The highest SSIMULACRA2 score is 100.
+
+        To keep an original image, add an inline comment on that file: `glimpse skip`.
+        Users with write access can do this. The workflow restores the original and updates this PR.
+        Future checks skip that image until its contents change.
+
+        Or run from the repository root on this PR's branch:
+        `cpx mathiasgrimm/glimpse-cli skip path/to/image.png --from={$main}`
+        Then commit the image and `.glimpse-baseline.json` together.
+
+        <!-- glimpse-source: {$main} -->
+
+        {$block[0]}
+
+        MD)
+        // The blobs are those of the two commits that the page compares.
+        ->and(json_decode(gzdecode(base64_decode($block[1])), true))
+        ->toBe([[$blob(Images::png()), $blob(wasteful(Images::png())), 91.24, 43.7]]);
+
+    $run->link();
+    $link = '**[Compare the images before and after in Glimpse Compare](https://glimpseimg.com/compare#owner/repo/pull/7)**';
+    expect($run->results['link'])->toBe('success')
+        ->and($run->pulls[0]['body'])->toBe($link."\n\n".rtrim($body))
+        ->and(end($run->calls('gh')[0]))->toBe('process-token');
+
+    // Repeating the job adds nothing.
+    $linked = $run->pulls[0]['body'];
+    $calls = count($run->calls('gh'));
+    $run->link();
+    expect($run->pulls[0]['body'])->toBe($linked)
+        ->and($run->calls('gh'))->toHaveCount($calls + 1);
+
+    // The next run still finds what it needs in this text.
+    expect($run->run()->results)->toBe(['process' => 'success', 'publish' => 'skipped']);
+});
+
+test('a failed link leaves the PR as it is, and the job can be repeated', function () {
+    $run = optimizeRun()->run();
+    $body = $run->pulls[0]['body'];
+    $run->ghFails = 'pulls/7';
+    $run->link();
+    expect($run->results['link'])->toBe('failure')
+        ->and($run->pulls[0]['body'])->toBe($body);
+
+    $run->ghFails = '';
+    $run->results = [];
+    $run->link();
+    expect($run->results['link'])->toBe('success')
+        ->and($run->pulls[0]['body'])->toContain('](https://glimpseimg.com/compare#owner/repo/pull/7)');
+});
+
+test('a run that closes the PR or opens none has nothing to link', function () {
+    $run = optimizeRun()->run();
+    $run->commit(['images/photo.png' => Images::png(), '.glimpse-baseline.json' => baselineOf(['images/done.png' => [Images::png(), 'optimize'], 'images/photo.png' => [Images::png(), 'optimize']])]);
+    $run->images = [];
+    $run->run()->link();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success', 'link' => 'skipped'], implode("\n", $run->logs))
+        ->and($run->pulls)->toBe([]);
+});
+
+test('a PR with only a new baseline has no table', function () {
+    $run = optimizeRun();
+    $run->images = ['images/photo.png' => wasteful(Images::png())];
+    $run->run();
+
+    expect(array_keys($run->published))->toBe(['.glimpse-baseline.json'])
+        ->and($run->artifactFiles())->toBe(['baseline.json'])
+        ->and($run->pulls[0]['body'])->toContain('<!-- glimpse-source: ')
+        ->and($run->pulls[0]['body'])->not->toContain('SSIMULACRA2')
+        ->and($run->pulls[0]['body'])->not->toContain('glimpse-scores');
+});
+
+test('the PR opens without scores when the report is unusable', function (Closure $change, bool $warns) {
+    $run = optimizeRun();
+    $run->scores = ['images/photo.png' => [91.2, 43.7]];
+    $run->process();
+    $change($run->received('scores.json'));
+    $run->publish();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'])
+        ->and($run->pulls[0]['body'])->toContain('| <code>images/photo.png</code> | - | - |', '1 image has no SSIMULACRA2 score.')
+        ->and($run->pulls[0]['body'])->not->toContain('glimpse-scores')
+        ->and(str_contains($run->logs['Describe the images'], '::warning::'))->toBe($warns);
+})->with([
+    'missing' => [fn (string $file) => unlink($file), true],
+    'not JSON' => [fn (string $file) => file_put_contents($file, '{'), true],
+    'another shape' => [fn (string $file) => file_put_contents($file, '{"images":{"a":1}}'), true],
+    'an entry that is null' => [fn (string $file) => file_put_contents($file, '{"images":[null]}'), true],
+    'a link' => [function (string $file) {
+        rename($file, dirname($file, 2).'/real.json');
+        symlink(dirname($file, 2).'/real.json', $file);
+    }, true],
+    'another original' => [fn (string $file) => file_put_contents($file, preg_replace('/"before":"./', '"before":"x', file_get_contents($file))), false],
+    'another result' => [fn (string $file) => file_put_contents($file, preg_replace('/"after":"./', '"after":"x', file_get_contents($file))), false],
+]);
+
+test('the PR lists images without a score first, then the lowest', function () {
+    $described = describeImages([
+        ['path' => 'high.png', 'score' => 95, 'psnr' => 50],
+        ['path' => 'unknown.gif'],
+        ['path' => 'same.png', 'score' => 100],
+        ['path' => 'low.png', 'score' => -3.456, 'psnr' => 20.004, 'size' => 3 * 1024 ** 2, 'newSize' => 1024 ** 2],
+        ['path' => 'only-psnr.png', 'psnr' => 30],
+    ]);
+    preg_match_all('/^\| <code>.*$/m', $described['body'], $rows);
+
+    expect($rows[0])->toBe([
+        '| <code>only-psnr.png</code> | - | 30.00 dB | 2.0 KB | 1.0 KB | 50.0% |',
+        '| <code>unknown.gif</code> | - | - | 2.0 KB | 1.0 KB | 50.0% |',
+        '| <code>low.png</code> | -3.46 | 20.00 dB | 3.0 MB | 1.0 MB | 66.7% |',
+        '| <code>high.png</code> | 95.00 | 50.00 dB | 2.0 KB | 1.0 KB | 50.0% |',
+        '| <code>same.png</code> | 100.00 | no loss | 2.0 KB | 1.0 KB | 50.0% |',
+    ])->and($described['body'])->toContain('**5 images, 2.0 MB smaller (66.6%).** SSIMULACRA2 scores: -3.46 to 100.00. 2 images have no SSIMULACRA2 score.')
+        // An image without any score is left out, and counts as unscored on the page.
+        ->and(array_map(fn (array $row): array => array_slice($row, 2), $described['scores']))->toBe([[null, 30], [-3.46, 20], [95, 50], [100, null]]);
+});
+
+test('the PR only shows numbers that can be scores', function (mixed $score, mixed $psnr) {
+    $described = describeImages([['path' => 'a.png', 'score' => $score, 'psnr' => $psnr]]);
+
+    expect($described['body'])->toContain('| <code>a.png</code> | - | - |')
+        ->and($described['scores'])->toBeNull();
+})->with([
+    'text' => ['<b>90</b>', '40'],
+    'too high' => [100.1, 1000.1],
+    'too low' => [-10001, -0.1],
+    'lists' => [[90], [40]],
+    'true' => [true, true],
+]);
+
+test('no file name can break the text of the PR', function (string $path, string $shown) {
+    $described = describeImages([['path' => $path, 'score' => 90, 'psnr' => 40]]);
+
+    expect($described['body'])->toContain("| <code>{$shown}</code> | 90.00 | 40.00 dB |")
+        // The next run and the page both read the first marker they find.
+        ->and(substr_count($described['body'], '<!--'))->toBe(2)
+        ->and(substr_count($described['body'], '<code>'))->toBe(1)
+        ->and(html_entity_decode($shown))->toBe($path);
+})->with([
+    'a marker' => ['<!-- glimpse-source: a -->.png', '&#60;&#33;--&#32;glimpse-source&#58;&#32;a&#32;--&#62;.png'],
+    'a cell' => ['a|b`c.png', 'a&#124;b&#96;c.png'],
+    'a new line' => ["a\nb.png", 'a&#10;b.png'],
+    'a mention' => ['@owner/#1.png', '&#64;owner/&#35;1.png'],
+    'Markdown' => ['_a_*b*.png', '&#95;a&#95;&#42;b&#42;.png'],
+    'an entity' => ['&lt;.png', '&#38;lt&#59;.png'],
+    'other letters' => ['ação 😀.png', 'a&#231;&#227;o&#32;&#128512;.png'],
+]);
+
+test('a very long list of images still fits in the PR', function (int $count, string $path) {
+    $described = describeImages(array_map(fn (int $i): array => ['path' => sprintf($path, $i), 'score' => $i / 100, 'psnr' => 30 + $i / 7], range(1, $count)));
+    $shown = substr_count($described['body'], '| <code>');
+
+    // GitHub allows 65536 characters, and the link comes on top.
+    expect(strlen($described['body']))->toBeLessThan(62000)
+        ->and($shown)->toBeGreaterThan(50)->toBeLessThanOrEqual(500)
+        ->and($described['body'])->toContain('And '.($count - $shown).' more images.', '<!-- glimpse-source: '.str_repeat('d', 40).' -->', "**{$count} images, ")
+        ->and(count($described['scores']))->toBeGreaterThan(500)
+        ->and($described['scores'][0][2])->toBe(0.01);
+})->with([
+    [3000, 'images/%04d.png'],
+    [3000, str_repeat('ü', 200).'/%04d.png'],
+    [600, '%d.png'],
+]);
 
 test('the optimization workflow does the same for a push and for a merged pull request', function (string $event, string $branch) {
     $photo = wasteful(Images::png());
@@ -1373,7 +1635,7 @@ test('the optimization workflow does the same for a push and for a merged pull r
     $source = $run->commit(['images/other.png' => Images::png()], $branch);
     $run->run();
     expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
-        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix', '--skips-from='.$run->directory('process/temp').'/open-pr-baseline.json'])
+        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix', '--report='.$run->directory('process/temp').'/scores.json', '--skips-from='.$run->directory('process/temp').'/open-pr-baseline.json'])
         ->and(array_keys($run->published))->toBe(['.glimpse-baseline.json', 'images/photo.png'])
         ->and($run->pulls)->toHaveCount(1)
         ->and($run->pulls[0]['body'])->toContain("<!-- glimpse-source: {$source} -->");
@@ -1460,7 +1722,7 @@ test('the optimization workflow handles any file name and keeps file modes', fun
         expect($run->published[$name])->toBe(['mode' => $name === '-rf.png' ? '100755' : '100644', 'contents' => Images::png()]);
     }
     foreach ($run->artifactFiles() as $file) {
-        expect($file)->toMatch('/^([0-9a-f]{64}|baseline\.json)$/');
+        expect($file)->toMatch('/^([0-9a-f]{64}|baseline\.json|scores\.json)$/');
     }
 });
 
@@ -1498,7 +1760,7 @@ test('the optimization workflow keeps the skips of the open PR as they were when
     $file = $run->directory('process/temp').'/open-pr-baseline.json';
     expect($run->results['process'])->toBe('success', implode("\n", $run->logs))
         ->and($run->outputs['head'])->toBe($head)
-        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix', '--skips-from='.$file])
+        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix', '--report='.$run->directory('process/temp').'/scores.json', '--skips-from='.$file])
         ->and(file_get_contents($file))->toBe(baselineOf(['images/photo.png' => [$photo, 'skip']]));
 
     // The branch moved, so this run must not replace it.
@@ -1523,7 +1785,7 @@ test('the optimization workflow takes skips only from its own open PR', function
     $run->run();
 
     expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
-        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix'])
+        ->and($run->calls('cli')[0][1])->toBe(['check', '.', '--fix', '--report='.$run->directory('process/temp').'/scores.json'])
         ->and($run->published)->toHaveKey('images/photo.png');
 })->with([
     'no PR' => [fn (OptimizeRun $run) => null],
