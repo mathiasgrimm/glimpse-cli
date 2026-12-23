@@ -1003,6 +1003,29 @@ describe('--skips-from', function () {
         ],
     ]);
 
+    test('refuses two images that share a baseline key, which only matters with the option', function () {
+        fakeAnalyze(bestPercent: 3.2);
+        $nested = createImage('assets/photo.jpeg', Images::jpg().'nested');
+        $root = createImage('assets\\photo.jpeg', Images::jpg().'root');
+        writeBaseline(['assets/photo.jpeg' => baselineEntry($nested, 'optimize')]);
+        $from = writeSkips(['assets/photo.jpeg' => baselineEntry($root, 'skip')]);
+        $before = workspaceFiles();
+
+        expect(checkWithSkips($from))->toBe(1)
+            ->and(trim(Artisan::output()))->toBe('--skips-from cannot tell two images apart that share the baseline key assets/photo.jpeg. Nothing changed.')
+            ->and(workspaceFiles())->toBe($before);
+        Http::assertNothingSent();
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--json' => true]))->toBe(0);
+        $report = checkReport();
+
+        expect($report['total'])->toBe(1)
+            ->and($report['baseline_skipped'])->toBe(1)
+            ->and($report['fixed'])->toBe([])
+            ->and(workspaceFiles())->toBe($before);
+        Http::assertSentCount(1);
+    });
+
     test('refuses options and inputs it cannot work with before any request', function (array $arguments, string $message) {
         Http::fake();
         $path = createImage('sub/photo.png');

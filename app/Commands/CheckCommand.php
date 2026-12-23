@@ -205,7 +205,15 @@ class CheckCommand extends GlimpseCommand
         $found = [];
 
         foreach ($files as $path) {
-            $found[$prefix.Paths::relativePath($dir, $path)] = $path;
+            $key = $prefix.Paths::relativePath($dir, $path);
+
+            // Keys use forward slashes only, so a file named "a\b.png" has
+            // the key of a/b.png and a skip could be matched to either one.
+            if (isset($found[$key])) {
+                throw new ApiException("--skips-from cannot tell two images apart that share the baseline key {$key}. Nothing changed.");
+            }
+
+            $found[$key] = $path;
         }
 
         $carried = $baseline->carrySkips($skips, $found);
