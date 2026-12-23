@@ -112,7 +112,8 @@ If a release stops midway, do not finish it by hand. First look at the version o
 Then look at your local `main`:
 
 - `builds/glimpse` is changed but not committed: restore it with `git restore --staged --worktree builds/glimpse`.
-- The build commit is not pushed: push it with `git push --no-follow-tags origin main`. If `main` moved on GitHub in the meantime, drop the local build commit and pull instead.
+- The build was killed: `config/app.php` and `box.json` can still have the values of the build, because the build command restores them only at its end. Restore them with `git restore config/app.php box.json`. An unfinished `glimpse.phar` can also stay behind in the project folder. Delete it. `make release` does not start while one of these is left.
+- The build commit is not pushed: push it with `git push --no-follow-tags origin refs/heads/main:refs/heads/main`. If `main` moved on GitHub in the meantime, drop the local build commit and pull instead.
 
 Then run `make release` again. If a build commit is already on `main`, this adds another one, because two builds of the same source are not byte-identical.
 
