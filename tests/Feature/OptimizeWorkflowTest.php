@@ -829,7 +829,7 @@ function baselineOf(array $files): string
     ], $files)], JSON_THROW_ON_ERROR);
 }
 
-test('external actions are pinned to a commit with a version comment', function (string $yaml) {
+test('external actions are pinned to a commit with a full version comment', function (string $yaml) {
     $uses = [];
     foreach (Yaml::parse($yaml)['jobs'] as $job) {
         array_push($uses, ...array_column([$job, ...($job['steps'] ?? [])], 'uses'));
@@ -842,7 +842,8 @@ test('external actions are pinned to a commit with a version comment', function 
 
     foreach ($lines[1] as $line) {
         if (! str_starts_with($line, 'mathiasgrimm/glimpse-cli/')) {
-            expect($line)->toMatch('/^[^@\s]+@[0-9a-f]{40} # v?\d+(\.\d+)*$/');
+            // Dependabot only updates a comment that names the version of the commit.
+            expect($line)->toMatch('/^[^@\s]+@[0-9a-f]{40} # v?\d+\.\d+\.\d+$/');
         }
     }
 })->with(function () {

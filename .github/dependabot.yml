@@ -1,0 +1,20 @@
+# No Composer updates: its packages go into the PHAR and are updated on purpose.
+# Security updates for Composer are on in the repository settings. GitHub sends no
+# alerts for actions pinned to a commit, so this weekly run keeps them current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Do not use a new release of an action in its first days.
+    cooldown:
+      default-days: 7
+    groups:
+      # One PR for all actions.
+      actions:
+        patterns:
+          - '*'
+    ignore:
+      # glimpse.yml calls our own workflows at the major tag on purpose.
+      - dependency-name: 'mathiasgrimm/glimpse-cli*'
