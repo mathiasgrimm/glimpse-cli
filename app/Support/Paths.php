@@ -84,6 +84,21 @@ final class Paths
     }
 
     /**
+     * Whether an open stream, like STDOUT, leads into the file at the path.
+     * A closed stream or one that cannot be examined leads nowhere.
+     */
+    public static function isOpenAs(string $path, mixed $stream): bool
+    {
+        clearstatcache(true);
+
+        $file = @stat($path);
+        $open = is_resource($stream) ? @fstat($stream) : false;
+
+        return $file !== false && $open !== false && $file['ino'] !== 0
+            && $file['dev'] === $open['dev'] && $file['ino'] === $open['ino'];
+    }
+
+    /**
      * Whether the path names an open descriptor of a process, like
      * /dev/stdout or /dev/fd/3, directly or through links. The disk reports
      * whatever the descriptor is connected to, so one that is redirected

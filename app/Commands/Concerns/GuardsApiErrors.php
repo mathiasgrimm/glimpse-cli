@@ -14,6 +14,12 @@ use MathiasGrimm\GlimpsePhp\ValidationException;
 trait GuardsApiErrors
 {
     /**
+     * Whether STDOUT leads into the image that was refused as a target, so
+     * the message about it must not go there.
+     */
+    private bool $stdoutIsTarget = false;
+
+    /**
      * @param  Closure(): (int|null)  $callback
      */
     protected function runGuarded(Closure $callback): int
@@ -63,7 +69,8 @@ trait GuardsApiErrors
     private function diagnostic(string $message): void
     {
         $machineOutput = ($this->hasOption('json') && $this->option('json'))
-            || ($this->hasOption('output') && $this->option('output') === '-');
+            || ($this->hasOption('output') && $this->option('output') === '-')
+            || $this->stdoutIsTarget;
 
         if ($machineOutput) {
             fwrite(STDERR, $message.PHP_EOL);

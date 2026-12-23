@@ -112,3 +112,22 @@ test('isDescriptor recognizes the descriptors of a process, also through links',
         expect(Paths::isDescriptor($path))->toBeFalse($path);
     }
 });
+
+test('isOpenAs recognizes a stream that leads into the file', function () {
+    createImage('photo.png');
+    createImage('other.png');
+    chdirWorkspace();
+    symlink('photo.png', 'alias.png');
+    $stream = fopen('photo.png', 'r+');
+
+    expect(Paths::isOpenAs('./photo.png', $stream))->toBeTrue()
+        ->and(Paths::isOpenAs('alias.png', $stream))->toBeTrue()
+        ->and(Paths::isOpenAs('other.png', $stream))->toBeFalse()
+        ->and(Paths::isOpenAs('missing.png', $stream))->toBeFalse()
+        ->and(Paths::isOpenAs('photo.png', fopen('php://memory', 'r+')))->toBeFalse();
+
+    fclose($stream);
+
+    expect(Paths::isOpenAs('photo.png', $stream))->toBeFalse()
+        ->and(Paths::isOpenAs('photo.png', null))->toBeFalse();
+});

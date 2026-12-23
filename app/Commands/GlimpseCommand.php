@@ -139,6 +139,10 @@ abstract class GlimpseCommand extends Command
             throw new ApiException("Could not write {$path}: it is not a regular file.");
         }
 
+        if ($this->inPlace()) {
+            $this->refuseOwnOutput($path);
+        }
+
         $backup = $exists && ! $isStream ? $this->backUp($path) : null;
 
         if (@file_put_contents($path, $bytes) === strlen($bytes)
@@ -157,6 +161,19 @@ abstract class GlimpseCommand extends Command
         }
 
         throw new ApiException("Could not write {$path}.");
+    }
+
+    /**
+     * Refuse a target that the shell redirected this command's own output
+     * into: the messages would land in the image after it was verified.
+     */
+    private function refuseOwnOutput(string $path): void
+    {
+        $this->stdoutIsTarget = Paths::isOpenAs($path, STDOUT);
+
+        if ($this->stdoutIsTarget || Paths::isOpenAs($path, STDERR)) {
+            throw new ApiException("Could not write {$path}: the output of this command goes to the same file. Redirect it somewhere else.");
+        }
     }
 
     /**

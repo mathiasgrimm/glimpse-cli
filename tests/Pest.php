@@ -4,6 +4,7 @@ use Illuminate\Support\Facades\File;
 use MathiasGrimm\GlimpseCli\Glimpse\Config;
 use MathiasGrimm\GlimpseCli\Support\BaselineFile;
 use MathiasGrimm\GlimpseCli\Support\Sleeper;
+use Symfony\Component\Process\Process;
 use Tests\Fixtures\Images;
 use Tests\TestCase;
 
@@ -276,4 +277,23 @@ function fullInfoApiResponse(): array
         ],
         'properties' => ['exif:Make' => 'Canon'],
     ];
+}
+
+/**
+ * Run an image command in a process of its own, in the test workspace and
+ * against a faked API. The shell script gets the command as "$@" and can
+ * cap or redirect it. The timeout turns a write that waits forever into a
+ * failure.
+ *
+ * @param  list<string>  $command
+ * @param  array<string, string>  $environment
+ */
+function runInShell(string $script, string $format, array $command, array $environment = []): Process
+{
+    $process = new Process([
+        'sh', '-c', $script, 'sh', PHP_BINARY, base_path('tests/Fixtures/run-image-command.php'), $format, ...$command,
+    ], workspace(), $environment + ['GLIMPSE_TOKEN' => 'test-token', 'GLIMPSE_API_URL' => false], timeout: 20);
+    $process->run();
+
+    return $process;
 }

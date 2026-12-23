@@ -566,6 +566,48 @@ describe('--fix', function () {
         Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/analyze') && ! array_key_exists('quality', $request->data()));
     });
 
+    test('refuses an image behind an open descriptor before any request', function (string $input, bool $json) {
+        createImage('photo.png');
+        symlink('/dev/fd/3', workspace().'/alias.png');
+        $log = test()->configHome.'/requests.log';
+
+        $process = runInShell('exec "$@" 3<> photo.png', 'png', ['check', $input, '--fix', ...($json ? ['--json'] : [])], ['REQUEST_LOG' => $log]);
+
+        expect($json ? $process->getErrorOutput() : $process->getOutput())
+            ->toContain("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.")
+            ->and($process->getExitCode())->toBe(1)
+            ->and(file_exists($log))->toBeFalse()
+            ->and(file_get_contents(workspace().'/photo.png'))->toBe(Images::png())
+            ->and(readlink(workspace().'/alias.png'))->toBe('/dev/fd/3')
+            ->and(scandir(workspace()))->toBe(['.', '..', 'alias.png', 'photo.png']);
+    })->with([
+        'a link' => ['alias.png', false],
+        'a link, --json' => ['alias.png', true],
+        'the descriptor itself' => ['/dev/fd/3', false],
+    ]);
+
+    test('still checks an image behind an open descriptor without --fix', function () {
+        createImage('photo.png');
+        symlink('/dev/fd/3', workspace().'/alias.png');
+
+        $process = runInShell('exec "$@" 3<> photo.png', 'png', ['check', 'alias.png']);
+
+        expect($process->getOutput())->toContain('1 of 1 image needs optimization')
+            ->and($process->getExitCode())->toBe(1)
+            ->and(file_get_contents(workspace().'/photo.png'))->toBe(Images::png());
+    });
+
+    test('fixes an image behind an ordinary link', function () {
+        createImage('photo.png');
+        symlink('photo.png', workspace().'/alias.png');
+
+        $process = runInShell('exec "$@"', 'png', ['check', 'alias.png', '--fix']);
+
+        expect($process->getExitCode())->toBe(0)
+            ->and(file_get_contents(workspace().'/photo.png'))->toBe(str_repeat('R', 5000))
+            ->and(is_link(workspace().'/alias.png'))->toBeTrue();
+    });
+
     test('rejects invalid quality and quality without fix before requests', function (array $options, string $message) {
         Http::fake();
         $this->artisan('check', ['input' => createImage()] + $options)

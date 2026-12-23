@@ -41,6 +41,12 @@ class CheckCommand extends GlimpseCommand
 
             [$dir, $files] = $this->collect($input);
 
+            // Optimizing writes to a descriptor directly, without a copy of
+            // the old content to put back when the write fails.
+            if ($this->option('fix') && Paths::isDescriptor($input)) {
+                throw new ApiException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.");
+            }
+
             $skipped = 0;
             $skips = $skipsFrom === null ? null : $this->loadSkips($skipsFrom, $input);
             $carried = [];

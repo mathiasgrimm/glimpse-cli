@@ -56,23 +56,6 @@ function diskIgnoresCase(): bool
 }
 
 /**
- * Run optimize in a process of its own. The script gets the command as "$@"
- * and can cap or redirect it. The timeout turns a write that waits forever
- * into a failure.
- *
- * @param  list<string>  $arguments
- */
-function optimizeInShell(string $script, string $format, array $arguments): Process
-{
-    $process = new Process([
-        'sh', '-c', $script, 'sh', PHP_BINARY, base_path('tests/Fixtures/run-optimize.php'), $format, ...$arguments,
-    ], workspace(), ['GLIMPSE_TOKEN' => 'test-token', 'GLIMPSE_API_URL' => false], timeout: 20);
-    $process->run();
-
-    return $process;
-}
-
-/**
  * Run optimize in a process that may not write a file beyond 512 or 1024
  * bytes, depending on the shell. The write then stops halfway, like on a
  * full disk.
@@ -81,7 +64,7 @@ function optimizeInShell(string $script, string $format, array $arguments): Proc
  */
 function optimizeWithWriteLimit(string $format, array $arguments): Process
 {
-    return optimizeInShell('trap "" XFSZ; ulimit -f 1; exec "$@"', $format, $arguments);
+    return runInShell('trap "" XFSZ; ulimit -f 1; exec "$@"', $format, ['optimize', ...$arguments]);
 }
 
 /**
@@ -491,7 +474,7 @@ test('--in-place refuses a target that is not a regular file', function (Closure
     createImage('photo.png', 'original');
     $arrange();
 
-    $process = optimizeInShell('exec "$@" '.$redirect, 'jpg', ['photo.png', '--in-place', '--force']);
+    $process = runInShell('exec "$@" '.$redirect, 'jpg', ['optimize', 'photo.png', '--in-place', '--force']);
 
     expect($process->getOutput().$process->getErrorOutput())->toContain('Could not write photo.jpg: it is not a regular file.')
         ->and($process->getExitCode())->toBe(1)
@@ -512,7 +495,7 @@ test('an explicit output can be a redirected descriptor', function (string $outp
     createImage('photo.png', 'original');
     symlink('/dev/fd/3', 'alias.jpg');
 
-    $process = optimizeInShell('exec "$@" '.$redirect.' redirected.jpg', 'jpg', ['photo.png', '--output', $output, '--force']);
+    $process = runInShell('exec "$@" '.$redirect.' redirected.jpg', 'jpg', ['optimize', 'photo.png', '--output', $output, '--force']);
 
     expect($process->getExitCode())->toBe(0)
         ->and(file_get_contents('redirected.jpg'))->toBe(str_repeat('R', 5000))
@@ -527,7 +510,7 @@ test('an explicit output can be a redirected descriptor', function (string $outp
 test('an explicit output can be the redirected /dev/stdout', function () {
     createImage('photo.png', 'original');
 
-    $process = optimizeInShell('exec "$@" > redirected.jpg', 'jpg', ['photo.png', '--output', '/dev/stdout', '--force']);
+    $process = runInShell('exec "$@" > redirected.jpg', 'jpg', ['optimize', 'photo.png', '--output', '/dev/stdout', '--force']);
 
     // The summary line goes to the same place. Where it lands depends on
     // the system: macOS appends it, Linux writes it over the start.
@@ -535,6 +518,17 @@ test('an explicit output can be the redirected /dev/stdout', function () {
         ->and((string) file_get_contents('redirected.jpg'))->toContain('Wrote /dev/stdout (', str_repeat('R', 4500))
         ->and(file_get_contents('photo.png'))->toBe('original');
 });
+
+test('an explicit output may be the file that the output of the command goes to', function (string $redirect) {
+    createImage('photo.png', 'original');
+
+    $process = runInShell('exec "$@" '.$redirect.' small.jpg', 'jpg', ['optimize', 'photo.png', '--output', 'small.jpg', '--force']);
+
+    // The input stays, so nothing is lost when a message ends up in there.
+    expect($process->getExitCode())->toBe(0)
+        ->and((string) file_get_contents('small.jpg'))->toContain(str_repeat('R', 4500))
+        ->and(file_get_contents('photo.png'))->toBe('original');
+})->with(['STDOUT' => '>', 'STDERR' => '2>']);
 
 test('an explicit output can be a named pipe', function () {
     createImage('photo.png', 'original');
@@ -544,7 +538,7 @@ test('an explicit output can be a named pipe', function () {
     $reader->start();
 
     try {
-        $process = optimizeInShell('exec "$@"', 'jpg', ['photo.png', '--output', 'pipe.jpg', '--force']);
+        $process = runInShell('exec "$@"', 'jpg', ['optimize', 'photo.png', '--output', 'pipe.jpg', '--force']);
         $reader->wait();
     } finally {
         $reader->stop(0);
@@ -566,3 +560,68 @@ test('an explicit output that is a directory is reported', function () {
         ->and(Artisan::output())->toContain('Could not write taken.png.')
         ->and(filesOnDisk())->toBe(['photo.png' => Images::png()]);
 });
+
+test('--in-place refuses a target that the output of the command goes to', function (array $command, string $redirect, string $target, array $before, array $after, string $stream) {
+    foreach ($before as $name => $contents) {
+        createImage($name, $contents);
+    }
+
+    $process = runInShell('exec "$@" '.$redirect, pathinfo($target, PATHINFO_EXTENSION), [...$command, '--in-place', '--force']);
+
+    // The message goes where the user can see it, not into the image.
+    expect($stream === 'stderr' ? $process->getErrorOutput() : $process->getOutput())
+        ->toContain("Could not write {$target}: the output of this command goes to the same file. Redirect it somewhere else.")
+        ->and($process->getExitCode())->toBe(1)
+        ->and(filesOnDisk())->toBe($after);
+})->with([
+    'convert, STDOUT' => [
+        ['convert', 'photo.png', '--format', 'jpg'], '> photo.jpg', 'photo.jpg',
+        ['photo.png' => 'original'], ['photo.jpg' => '', 'photo.png' => 'original'], 'stderr',
+    ],
+    'optimize, STDOUT' => [
+        ['optimize', 'photo.png'], '> photo.jpg', 'photo.jpg',
+        ['photo.png' => 'original'], ['photo.jpg' => '', 'photo.png' => 'original'], 'stderr',
+    ],
+    'STDOUT added to an image' => [
+        ['optimize', 'photo.png'], '>> photo.jpg', 'photo.jpg',
+        ['photo.jpg' => 'taken', 'photo.png' => 'original'], ['photo.jpg' => 'taken', 'photo.png' => 'original'], 'stderr',
+    ],
+    'STDOUT added to the input itself' => [
+        ['optimize', './photo.png'], '>> photo.png', './photo.png',
+        ['photo.png' => 'original'], ['photo.png' => 'original'], 'stderr',
+    ],
+    'convert, STDERR' => [
+        ['convert', 'photo.png', '--format', 'jpg'], '2> photo.jpg', 'photo.jpg',
+        ['photo.png' => 'original'], ['photo.jpg' => '', 'photo.png' => 'original'], 'stdout',
+    ],
+    'STDERR added to an image' => [
+        ['optimize', 'photo.png'], '2>> photo.jpg', 'photo.jpg',
+        ['photo.jpg' => 'taken', 'photo.png' => 'original'], ['photo.jpg' => 'taken', 'photo.png' => 'original'], 'stdout',
+    ],
+]);
+
+test('--in-place refuses a target that both streams go to', function () {
+    createImage('photo.png', 'original');
+
+    $process = runInShell('exec "$@" > photo.jpg 2>&1', 'jpg', ['optimize', 'photo.png', '--in-place', '--force']);
+
+    expect($process->getExitCode())->toBe(1)
+        ->and(file_get_contents('photo.jpg'))->toContain('Redirect it somewhere else.')
+        ->and(file_get_contents('photo.png'))->toBe('original');
+});
+
+test('--in-place works while the output goes somewhere else', function (string $redirect, array $files) {
+    createImage('photo.jpg', 'taken');
+    createImage('photo.png', 'original');
+
+    $process = runInShell('exec "$@" '.$redirect, 'jpg', ['convert', 'photo.png', '--format', 'jpg', '--in-place', '--force']);
+
+    expect($process->getExitCode())->toBe(0)
+        ->and(file_get_contents('photo.jpg'))->toBe(str_repeat('R', 5000))
+        ->and(array_keys(filesOnDisk()))->toBe($files);
+})->with([
+    'pipes' => ['', ['photo.jpg']],
+    'other files' => ['> out.txt 2> errors.txt', ['errors.txt', 'out.txt', 'photo.jpg']],
+    '/dev/null' => ['> /dev/null 2>&1', ['photo.jpg']],
+    'closed streams' => ['>&- 2>&-', ['photo.jpg']],
+]);
