@@ -214,11 +214,12 @@ final class BaselineFile
      * Add or refresh the entry for the file from its current on-disk
      * content. A file that vanished or turned unreadable in the meantime
      * is skipped rather than crashing the run; it either no longer needs
-     * an entry or will simply re-enter the next scan.
+     * an entry or will simply re-enter the next scan. So is anything but a
+     * file: reading a named pipe back would wait forever.
      */
     public function record(string $relative, string $absolute, string $via): void
     {
-        $size = @filesize($absolute);
+        $size = is_file($absolute) ? @filesize($absolute) : false;
         $hash = $size === false ? false : @hash_file('xxh128', $absolute);
 
         if ($size === false || $hash === false) {

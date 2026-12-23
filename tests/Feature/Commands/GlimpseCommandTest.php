@@ -4,6 +4,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
 use Symfony\Component\Process\Process;
 use Tests\Fixtures\Images;
+use Tests\Fixtures\LossyDisk;
 
 /**
  * The --in-place contract every transform command honors through the shared
@@ -15,6 +16,8 @@ beforeEach(function () {
     putenv('GLIMPSE_TOKEN=test-token');
     chdirWorkspace();
 });
+
+afterEach(fn () => LossyDisk::unmount());
 
 /**
  * Every file below the workspace with its content, dot files included, so a
@@ -53,6 +56,23 @@ function diskIgnoresCase(): bool
 }
 
 /**
+ * Run optimize in a process of its own. The script gets the command as "$@"
+ * and can cap or redirect it. The timeout turns a write that waits forever
+ * into a failure.
+ *
+ * @param  list<string>  $arguments
+ */
+function optimizeInShell(string $script, string $format, array $arguments): Process
+{
+    $process = new Process([
+        'sh', '-c', $script, 'sh', PHP_BINARY, base_path('tests/Fixtures/run-optimize.php'), $format, ...$arguments,
+    ], workspace(), ['GLIMPSE_TOKEN' => 'test-token', 'GLIMPSE_API_URL' => false], timeout: 20);
+    $process->run();
+
+    return $process;
+}
+
+/**
  * Run optimize in a process that may not write a file beyond 512 or 1024
  * bytes, depending on the shell. The write then stops halfway, like on a
  * full disk.
@@ -61,13 +81,19 @@ function diskIgnoresCase(): bool
  */
 function optimizeWithWriteLimit(string $format, array $arguments): Process
 {
-    $process = new Process([
-        'sh', '-c', 'trap "" XFSZ; ulimit -f 1; exec "$@"', 'sh',
-        PHP_BINARY, base_path('tests/Fixtures/run-optimize.php'), $format, ...$arguments,
-    ], workspace(), ['GLIMPSE_TOKEN' => 'test-token', 'GLIMPSE_API_URL' => false]);
-    $process->run();
+    return optimizeInShell('trap "" XFSZ; ulimit -f 1; exec "$@"', $format, $arguments);
+}
 
-    return $process;
+/**
+ * Answer the optimize call and break the disk for the write that follows.
+ */
+function fakeOptimizeOnLossyDisk(string $format, string $name, int $losses = 1): void
+{
+    Http::fake(['*/v1/optimize' => function () use ($format, $name, $losses) {
+        LossyDisk::mount($name, $losses);
+
+        return Http::response(fakeTransformResponse($format));
+    }]);
 }
 
 dataset('in-place commands', [
@@ -380,5 +406,163 @@ test('an image that is write protected stays as it is', function () {
 
     expect($output)->toContain('Could not write ./photo.png.')
         ->and($status)->toBe(1)
+        ->and(filesOnDisk())->toBe(['photo.png' => Images::png()]);
+});
+
+test('a write that stops halfway behind a link restores the file and keeps the link', function () {
+    createImage('photo.png', 'original');
+    symlink('photo.png', 'alias.png');
+
+    $process = optimizeWithWriteLimit('png', ['alias.png', '--in-place']);
+
+    expect($process->getOutput())->toContain('Could not write alias.png.')
+        ->and($process->getExitCode())->toBe(1)
+        ->and(filesOnDisk())->toBe([
+            'alias.png' => ['link' => 'photo.png', 'content' => 'original'],
+            'photo.png' => 'original',
+        ]);
+});
+
+test('a write that stops halfway behind a dangling link removes the partial file and keeps the link', function () {
+    createImage('photo.png', 'original');
+    symlink('elsewhere.jpg', 'photo.jpg');
+
+    $process = optimizeWithWriteLimit('jpg', ['photo.png', '--in-place']);
+
+    expect($process->getOutput())->toContain('Could not write photo.jpg.')
+        ->and($process->getExitCode())->toBe(1)
+        ->and(filesOnDisk())->toBe([
+            'photo.jpg' => ['link' => 'elsewhere.jpg', 'content' => ''],
+            'photo.png' => 'original',
+        ]);
+});
+
+test('a write that reports success but keeps nothing leaves every file as it was', function (string $format, array $files, array $arguments, string $target) {
+    foreach ($files as $name => $contents) {
+        createImage($name, $contents);
+    }
+
+    fakeOptimizeOnLossyDisk($format, basename($target));
+
+    $exitCode = Artisan::call('optimize', $arguments);
+    LossyDisk::unmount();
+
+    expect(Artisan::output())->toContain("Could not write {$target}.")
+        ->and($exitCode)->toBe(1)
+        ->and(filesOnDisk())->toBe($files);
+})->with([
+    'over the input' => ['png', ['photo.png' => 'original'], ['input' => './photo.png', '--in-place' => true], './photo.png'],
+    'to a new name' => ['jpg', ['photo.png' => 'original'], ['input' => 'photo.png', '--in-place' => true], 'photo.jpg'],
+    'over another file' => ['jpg', ['photo.jpg' => 'taken', 'photo.png' => 'original'], ['input' => 'photo.png', '--in-place' => true, '--force' => true], 'photo.jpg'],
+    'over the input named as the output' => ['png', ['photo.png' => 'original'], ['input' => 'photo.png', '--output' => 'photo.png', '--force' => true], 'photo.png'],
+]);
+
+test('when the old content cannot be put back, the message names the copy next to the image', function () {
+    createImage('dir/photo.png', 'original');
+    fakeOptimizeOnLossyDisk('png', 'photo.png', losses: PHP_INT_MAX);
+
+    $exitCode = Artisan::call('optimize', ['input' => 'dir/photo.png', '--in-place' => true]);
+    LossyDisk::unmount();
+
+    expect(preg_match('/Could not write dir\/photo\.png\. Its previous content is in (\S+)\.\s/', Artisan::output(), $matches))->toBe(1)
+        ->and($exitCode)->toBe(1)
+        ->and(realpath(dirname($matches[1])))->toBe(realpath('dir'))
+        ->and(basename($matches[1]))->toStartWith('.glimpse-backup-')
+        ->and(file_get_contents($matches[1]))->toBe('original')
+        ->and(scandir('dir'))->toBe(['.', '..', basename($matches[1]), 'photo.png']);
+});
+
+test('--in-place keeps an input that already had the bytes of the result unless the result got a new file', function (bool $taken) {
+    // Two names of one file read the same after the write. Some disks give
+    // them different numbers, so equal content is what gives them away.
+    createImage('photo.jpeg', Images::jpg());
+
+    if ($taken) {
+        createImage('photo.jpg', 'taken');
+    }
+
+    [$exitCode] = runInPlace('optimize', ['--force' => true], 'jpg', 'photo.jpeg');
+
+    expect($exitCode)->toBe(0)
+        ->and(filesOnDisk())->toBe(($taken ? ['photo.jpeg' => Images::jpg()] : []) + ['photo.jpg' => Images::jpg()]);
+})->with(['the result replaced a file' => true, 'the result got a new file' => false]);
+
+test('--in-place refuses a target that is not a regular file', function (Closure $arrange, string $redirect) {
+    createImage('photo.png', 'original');
+    $arrange();
+
+    $process = optimizeInShell('exec "$@" '.$redirect, 'jpg', ['photo.png', '--in-place', '--force']);
+
+    expect($process->getOutput().$process->getErrorOutput())->toContain('Could not write photo.jpg: it is not a regular file.')
+        ->and($process->getExitCode())->toBe(1)
+        ->and(file_get_contents('photo.png'))->toBe('original')
+        ->and(glob('.glimpse-*'))->toBe([]);
+})->with([
+    'a link to a device' => [fn () => symlink('/dev/null', 'photo.jpg'), ''],
+    'a directory' => [fn () => mkdir('photo.jpg'), ''],
+    'a named pipe' => [fn () => (new Process(['mkfifo', 'photo.jpg'], workspace()))->mustRun(), ''],
+    'a link to a redirected descriptor' => [fn () => symlink('/dev/fd/3', 'photo.jpg'), '3> redirected.jpg'],
+    'a link to a link to a redirected descriptor' => [function () {
+        symlink('/dev/fd/3', 'hop');
+        symlink('hop', 'photo.jpg');
+    }, '3> redirected.jpg'],
+]);
+
+test('an explicit output can be a redirected descriptor', function (string $output, string $redirect) {
+    createImage('photo.png', 'original');
+    symlink('/dev/fd/3', 'alias.jpg');
+
+    $process = optimizeInShell('exec "$@" '.$redirect.' redirected.jpg', 'jpg', ['photo.png', '--output', $output, '--force']);
+
+    expect($process->getExitCode())->toBe(0)
+        ->and(file_get_contents('redirected.jpg'))->toBe(str_repeat('R', 5000))
+        ->and(file_get_contents('photo.png'))->toBe('original')
+        ->and(glob('.glimpse-*'))->toBe([]);
+})->with([
+    '/dev/stderr' => ['/dev/stderr', '2>'],
+    '/dev/fd/3' => ['/dev/fd/3', '3>'],
+    'a link to /dev/fd/3' => ['alias.jpg', '3>'],
+]);
+
+test('an explicit output can be the redirected /dev/stdout', function () {
+    createImage('photo.png', 'original');
+
+    $process = optimizeInShell('exec "$@" > redirected.jpg', 'jpg', ['photo.png', '--output', '/dev/stdout', '--force']);
+
+    // The summary line goes to the same place. Where it lands depends on
+    // the system: macOS appends it, Linux writes it over the start.
+    expect($process->getExitCode())->toBe(0)
+        ->and((string) file_get_contents('redirected.jpg'))->toContain('Wrote /dev/stdout (', str_repeat('R', 4500))
+        ->and(file_get_contents('photo.png'))->toBe('original');
+});
+
+test('an explicit output can be a named pipe', function () {
+    createImage('photo.png', 'original');
+    writeBaseline();
+    (new Process(['mkfifo', 'pipe.jpg'], workspace()))->mustRun();
+    $reader = new Process(['cat', 'pipe.jpg'], workspace(), timeout: 20);
+    $reader->start();
+
+    try {
+        $process = optimizeInShell('exec "$@"', 'jpg', ['photo.png', '--output', 'pipe.jpg', '--force']);
+        $reader->wait();
+    } finally {
+        $reader->stop(0);
+    }
+
+    expect($process->getExitCode())->toBe(0)
+        ->and($reader->getOutput())->toBe(str_repeat('R', 5000))
+        ->and(filetype('pipe.jpg'))->toBe('fifo')
+        ->and(array_keys(baselineFiles()))->toBe(['photo.png'])
+        ->and(glob('.glimpse-backup-*'))->toBe([]);
+});
+
+test('an explicit output that is a directory is reported', function () {
+    createImage('photo.png');
+    mkdir('taken.png');
+    fakeTransform('optimize', 'png');
+
+    expect(Artisan::call('optimize', ['input' => 'photo.png', '--output' => 'taken.png', '--force' => true]))->toBe(1)
+        ->and(Artisan::output())->toContain('Could not write taken.png.')
         ->and(filesOnDisk())->toBe(['photo.png' => Images::png()]);
 });

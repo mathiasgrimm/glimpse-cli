@@ -94,3 +94,21 @@ test('sameFile does not know when a path leads nowhere', function () {
         ->and(Paths::sameFile('photo.png', 'dangling.png'))->toBeNull()
         ->and(Paths::sameFile('missing.png', 'missing.png'))->toBeNull();
 });
+
+test('isDescriptor recognizes the descriptors of a process, also through links', function () {
+    createImage('photo.png');
+    chdirWorkspace();
+    symlink('/dev/fd/3', 'direct.png');
+    symlink('./direct.png', 'indirect.png');
+    symlink('/dev', 'devices');
+    symlink('loop.png', 'loop.png');
+    symlink('photo.png', 'alias.png');
+
+    foreach (['/dev/stdin', '/dev/stdout', '/dev//stderr', '/dev/fd/3', '/proc/self/fd/1', '/proc/12/task/34/fd/5', 'direct.png', './indirect.png', 'devices/stdout'] as $path) {
+        expect(Paths::isDescriptor($path))->toBeTrue($path);
+    }
+
+    foreach (['photo.png', 'alias.png', 'loop.png', 'missing.png', '/dev/null', '/dev/shm/photo.png', '/dev/fd', 'stdout', 'fd/1'] as $path) {
+        expect(Paths::isDescriptor($path))->toBeFalse($path);
+    }
+});

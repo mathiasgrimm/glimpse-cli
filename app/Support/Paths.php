@@ -84,6 +84,35 @@ final class Paths
     }
 
     /**
+     * Whether the path names an open descriptor of a process, like
+     * /dev/stdout or /dev/fd/3, directly or through links. The disk reports
+     * whatever the descriptor is connected to, so one that is redirected
+     * into a file looks like a regular file. The links are followed one by
+     * one because Linux resolves such a path all the way to that file.
+     */
+    public static function isDescriptor(string $path): bool
+    {
+        for ($hops = 0; $hops < 40; $hops++) {
+            $directory = rtrim(self::canonical(dirname($path)), '/');
+            $path = $directory.'/'.basename($path);
+
+            if (preg_match('#^/dev/(std(in|out|err)|fd/\d+)$|^/proc/(self|thread-self|\d+(/task/\d+)?)/fd/\d+$#D', $path) === 1) {
+                return true;
+            }
+
+            $target = is_link($path) ? @readlink($path) : false;
+
+            if ($target === false) {
+                return false;
+            }
+
+            $path = str_starts_with($target, '/') ? $target : $directory.'/'.$target;
+        }
+
+        return false;
+    }
+
+    /**
      * Whether the path lies strictly inside the directory. Both are
      * expected to be canonical absolute paths; separators are normalized
      * before comparing.

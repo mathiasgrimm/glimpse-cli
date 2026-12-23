@@ -82,15 +82,32 @@ abstract class GlimpseCommand extends Command
         }
 
         $this->refuseExistingTarget($path);
+        $isNew = ! file_exists($path);
         $this->writeImage($path, $result->bytes);
 
-        // Asked again now that the result is on disk: only a definite no
-        // makes the input a leftover.
-        if ($this->inPlace() && Paths::sameFile($input, $path) === false && ! @unlink($input)) {
+        if ($this->inPlace() && $this->isLeftover($input, $path, $isNew, $result->bytes) && ! @unlink($input)) {
             throw new ApiException("Wrote {$path}, but could not remove {$input}.");
         }
 
         return $path;
+    }
+
+    /**
+     * Whether the input is certainly another file than the one the result
+     * was just written to. Some disks number a file by its name, so two
+     * names of one file look like two files. Such a file was there before
+     * the write and now reads as the result, which is why an input with that
+     * content only counts as a leftover when the result got a new file.
+     */
+    private function isLeftover(string $input, string $path, bool $isNew, string $bytes): bool
+    {
+        if (Paths::sameFile($input, $path) !== false) {
+            return false;
+        }
+
+        $content = $isNew ? null : @file_get_contents($input);
+
+        return $content !== false && $content !== $bytes;
     }
 
     protected function refuseExistingTarget(string $path): void
@@ -104,15 +121,28 @@ abstract class GlimpseCommand extends Command
      * Write the image bytes, or throw with the disk as it was before. The
      * file is written through rather than swapped for a new one, so links,
      * the owner and the permissions survive. Opening it for writing empties
-     * it first, so its content is copied aside before that: on a full disk
-     * the copy is what fails, with the image still untouched.
+     * it first, so its content is copied aside before that. The write only
+     * counts once the file reads back as the image: some errors show up
+     * late, and a write to a device can succeed without keeping anything.
+     *
+     * An explicit output may also be a pipe, a device or a descriptor of
+     * this process, like /dev/stdout. Those cannot be copied or read back,
+     * so they are just written to. An in-place result must end up in a real
+     * file, because the input may be removed for it.
      */
     private function writeImage(string $path, string $bytes): void
     {
         $exists = file_exists($path);
-        $backup = is_file($path) ? $this->backUp($path) : null;
+        $isStream = Paths::isDescriptor($path) || ($exists && ! is_file($path));
 
-        if (@file_put_contents($path, $bytes) === strlen($bytes)) {
+        if ($isStream && $this->inPlace()) {
+            throw new ApiException("Could not write {$path}: it is not a regular file.");
+        }
+
+        $backup = $exists && ! $isStream ? $this->backUp($path) : null;
+
+        if (@file_put_contents($path, $bytes) === strlen($bytes)
+            && ($isStream || (! $this->inPlace() && ! is_file($path)) || @file_get_contents($path) === $bytes)) {
             if ($backup !== null) {
                 @unlink($backup);
             }
@@ -135,7 +165,7 @@ abstract class GlimpseCommand extends Command
      */
     private function backUp(string $path): string
     {
-        $backup = @tempnam(dirname($path), '.glimpse-');
+        $backup = @tempnam(dirname($path), '.glimpse-backup-');
 
         if ($backup !== false) {
             if (@copy($path, $backup) && @hash_file('xxh128', $backup) === @hash_file('xxh128', $path)) {
