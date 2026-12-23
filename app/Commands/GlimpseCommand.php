@@ -8,6 +8,7 @@ use MathiasGrimm\GlimpseCli\Commands\Concerns\RetriesImageCalls;
 use MathiasGrimm\GlimpseCli\Glimpse\Config;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\ImageResult;
+use Symfony\Component\Console\Output\OutputInterface;
 
 abstract class GlimpseCommand extends Command
 {
@@ -146,6 +147,16 @@ abstract class GlimpseCommand extends Command
         return (int) $value;
     }
 
+    /**
+     * Print a --json document. It is written raw: the console formatter
+     * would drop the backslash of a name like a\>b.png, which breaks the
+     * JSON, and take <info> in a name for a style tag.
+     */
+    protected function printJson(mixed $document, int $flags = 0): void
+    {
+        $this->output->writeln((string) json_encode($document, $flags | JSON_UNESCAPED_SLASHES), OutputInterface::OUTPUT_RAW);
+    }
+
     protected function emit(ImageResult $result, string $path): void
     {
         if ($this->option('json')) {
@@ -162,9 +173,9 @@ abstract class GlimpseCommand extends Command
                 $payload['psnr'] = $result->psnr;
             }
 
-            $line = (string) json_encode($payload, JSON_UNESCAPED_SLASHES);
-
-            $path === '-' ? fwrite(STDERR, $line.PHP_EOL) : $this->line($line);
+            $path === '-'
+                ? fwrite(STDERR, json_encode($payload, JSON_UNESCAPED_SLASHES).PHP_EOL)
+                : $this->printJson($payload);
 
             return;
         }

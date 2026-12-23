@@ -37,6 +37,15 @@ uses(TestCase::class)
     ->in('Feature', 'Unit');
 
 /**
+ * Two names that are one file on Windows and two files everywhere else,
+ * in both orders: the image a test acts on, and the one it must not touch.
+ */
+dataset('backslash twins', [
+    'the backslash name' => ['assets\\photo.jpeg', 'assets/photo.jpeg'],
+    'the slash name' => ['assets/photo.jpeg', 'assets\\photo.jpeg'],
+]);
+
+/**
  * The directory createImage() writes fixtures into.
  */
 function workspace(): string

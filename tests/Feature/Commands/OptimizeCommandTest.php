@@ -90,3 +90,44 @@ test('explicit same-path output keeps noncanonical filenames and updates the bas
         ->and(baselineFiles())->toBe([$filename => baselineEntry($input, 'optimize')]);
     Http::assertSent(fn (Request $request): bool => $request['quality'] === 85);
 })->with(['photo.jpeg', 'PHOTO.JPG', '-leading.jpeg']);
+
+test('records only the optimized one of two images that differ by a backslash', function (string $name, string $twin) {
+    chdirWorkspace();
+    fakeTransform('optimize', 'jpg');
+    $input = createImage($name, Images::jpg().'padding');
+    $twinEntry = baselineEntry(createImage($twin, Images::jpg().'twin'));
+    writeBaseline([$twin => $twinEntry]);
+
+    $this->artisan('optimize', ['input' => $name, '--output' => $name, '--force' => true])->assertExitCode(0);
+
+    expect(file_get_contents($input))->toBe(Images::jpg())
+        ->and(file_get_contents(workspace().'/'.$twin))->toBe(Images::jpg().'twin')
+        ->and(baselineFiles())->toEqual([$name => baselineEntry($input, 'optimize'), $twin => $twinEntry]);
+})->with('backslash twins');
+
+test('records a source with a backslash in its name next to its output', function () {
+    chdirWorkspace();
+    fakeTransform('optimize', 'jpg');
+    $input = createImage('assets\\photo.jpeg', Images::jpg().'padding');
+    createImage('assets/photo.jpeg', Images::jpg().'twin');
+    writeBaseline();
+
+    $this->artisan('optimize', ['input' => 'assets\\photo.jpeg'])->assertExitCode(0);
+
+    expect(baselineFiles())->toBe([
+        'assets\\photo.jpeg' => baselineEntry($input, 'optimize'),
+        'assets\\photo.optimized.jpg' => baselineEntry(workspace().'/assets\\photo.optimized.jpg', 'optimize'),
+    ]);
+});
+
+test('ignore rules for a directory do not stop recording an image that differs by a backslash', function () {
+    chdirWorkspace();
+    fakeTransform('optimize', 'jpg');
+    createImage('assets\\photo.jpeg', Images::jpg().'padding');
+    writeBaseline();
+    file_put_contents(workspace().'/.glimpseignore', "assets/\n");
+
+    $this->artisan('optimize', ['input' => 'assets\\photo.jpeg'])->assertExitCode(0);
+
+    expect(array_keys(baselineFiles()))->toBe(['assets\\photo.jpeg', 'assets\\photo.optimized.jpg']);
+});

@@ -133,3 +133,28 @@ test('skip restores a deleted tracked image', function () {
         ->and(file_get_contents(workspace().'/photo.png'))->toBe(Images::png())
         ->and(BaselineFile::load(workspace())->skips('photo.png', workspace().'/photo.png'))->toBeTrue();
 });
+
+test('skip restores the named one of two images that differ by a backslash', function (string $name, string $twin) {
+    $path = createImage($name, Images::jpg().'original');
+    $twinPath = createImage($twin, Images::jpg().'twin original');
+    skipGit(['--literal-pathspecs', 'add', '--', $name, $twin]);
+    skipGit(['commit', '-qm', 'Original images']);
+    file_put_contents($path, Images::jpg());
+    file_put_contents($twinPath, Images::jpg());
+
+    expect(Artisan::call('skip', ['input' => $name]))->toBe(0)
+        ->and(file_get_contents($path))->toBe(Images::jpg().'original')
+        ->and(file_get_contents($twinPath))->toBe(Images::jpg())
+        ->and(baselineFiles())->toBe([$name => baselineEntry($path, 'skip')]);
+})->with('backslash twins');
+
+test('skip refuses an untracked image whose backslash twin is tracked', function () {
+    createImage('assets/photo.jpeg', Images::jpg().'nested');
+    skipGit(['add', 'assets/photo.jpeg']);
+    skipGit(['commit', '-qm', 'Original']);
+    $path = createImage('assets\\photo.jpeg', Images::jpg().'untracked');
+
+    expect(Artisan::call('skip', ['input' => 'assets\\photo.jpeg']))->toBe(1)
+        ->and(file_get_contents($path))->toBe(Images::jpg().'untracked')
+        ->and(file_exists(baselinePath()))->toBeFalse();
+});

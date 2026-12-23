@@ -72,10 +72,12 @@ class CheckCommand extends GlimpseCommand
             $bar?->start();
 
             $rows = [];
+            $paths = [];
 
             try {
                 foreach ($files as $path) {
-                    $rows[] = $this->analyzeFile($client, $probe, $dir, $path, target: null, quality: null);
+                    $rows[] = $row = $this->analyzeFile($client, $probe, $dir, $path, target: null, quality: null);
+                    $paths[(string) $row['file']] = $path;
                     $bar?->advance();
                 }
 
@@ -101,7 +103,7 @@ class CheckCommand extends GlimpseCommand
             if ($this->option('fix') && $failed === []) {
                 $kept = $this->saveSkips($skips, $carried, $skipsFrom);
 
-                return $this->fix($dir, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
+                return $this->fix($paths, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
             }
 
             $this->option('json')
@@ -113,16 +115,17 @@ class CheckCommand extends GlimpseCommand
     }
 
     /**
+     * @param  array<string, string>  $paths  The path each file was analyzed at, by its reported name.
      * @param  list<array<string, mixed>>  $offenders
      */
-    private function fix(string $dir, array $offenders, int $total, float $threshold, int $skipped, ?int $quality, int $keptSkips): int
+    private function fix(array $paths, array $offenders, int $total, float $threshold, int $skipped, ?int $quality, int $keptSkips): int
     {
         $fixed = [];
         $failed = [];
 
         foreach ($offenders as $row) {
             $file = (string) $row['file'];
-            $path = rtrim($dir, '/').'/'.$file;
+            $path = Paths::normalize($paths[$file]);
             $arguments = ['input' => $path, '--output' => $path, '--force' => true];
 
             if ($quality !== null) {
@@ -205,15 +208,7 @@ class CheckCommand extends GlimpseCommand
         $found = [];
 
         foreach ($files as $path) {
-            $key = $prefix.Paths::relativePath($dir, $path);
-
-            // Keys use forward slashes only, so a file named "a\b.png" has
-            // the key of a/b.png and a skip could be matched to either one.
-            if (isset($found[$key])) {
-                throw new ApiException("--skips-from cannot tell two images apart that share the baseline key {$key}. Nothing changed.");
-            }
-
-            $found[$key] = $path;
+            $found[$prefix.Paths::relativePath($dir, $path)] = $path;
         }
 
         $carried = $baseline->carrySkips($skips, $found);
@@ -355,7 +350,7 @@ class CheckCommand extends GlimpseCommand
      */
     private function emitJson(array $offenders, array $failed, int $total, float $threshold, int $baselineSkipped, array $fixed = [], int $keptSkips = 0): void
     {
-        $this->line((string) json_encode([
+        $this->printJson([
             'threshold' => $threshold,
             'total' => $total,
             'needs_optimization' => count($offenders),
@@ -363,6 +358,6 @@ class CheckCommand extends GlimpseCommand
             'failed' => $failed,
             'baseline_skipped' => $baselineSkipped,
         ] + ($this->option('fix') ? ['fixed' => $fixed] : [])
-            + ($this->option('skips-from') === null ? [] : ['kept_skips' => $keptSkips]), JSON_UNESCAPED_SLASHES));
+            + ($this->option('skips-from') === null ? [] : ['kept_skips' => $keptSkips]));
     }
 }

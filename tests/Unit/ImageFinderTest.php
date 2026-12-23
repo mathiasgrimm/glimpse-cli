@@ -110,3 +110,33 @@ test('scans normally without a .glimpseignore file', function () {
         workspace().'/photo.png',
     ]);
 });
+
+test('ignore rules apply to a name with a backslash as it is on disk', function (string $rule, array $found) {
+    chdirWorkspace();
+    createImage('assets/photo.png');
+    createImage('assets\\photo.png');
+    createImage('\\photo.png');
+    createImage('photo.png');
+
+    file_put_contents(workspace().'/.glimpseignore', $rule.PHP_EOL);
+
+    expect((new ImageFinder)->find('.'))->toBe($found);
+})->with([
+    'the directory' => ['assets/', ['./\\photo.png', './assets\\photo.png', './photo.png']],
+    'the file in the directory' => ['/assets/photo.png', ['./\\photo.png', './assets\\photo.png', './photo.png']],
+    'the name with a backslash' => ['/assets?photo.png', ['./\\photo.png', './assets/photo.png', './photo.png']],
+    'the file in the root' => ['/photo.png', ['./\\photo.png', './assets/photo.png', './assets\\photo.png']],
+    'the name with a leading backslash' => ['/?photo.png', ['./assets/photo.png', './assets\\photo.png', './photo.png']],
+]);
+
+test('ignore rules apply inside a directory with a backslash in its name', function () {
+    chdirWorkspace();
+    createImage('vendor/logo.png');
+    createImage('vendor\\own/logo.png');
+    createImage('vendor\\own/skip.png');
+
+    file_put_contents(workspace().'/.glimpseignore', "vendor/\nvendor?own/skip.png\n");
+
+    expect((new ImageFinder)->find('.'))->toBe(['./vendor\\own/logo.png'])
+        ->and((new ImageFinder)->find('vendor\\own'))->toBe(['vendor\\own/logo.png']);
+});

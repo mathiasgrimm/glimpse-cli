@@ -53,8 +53,26 @@ test('ignores nothing when the file is missing or empty', function () {
         ->and(ignoreFile('')->ignores('logo.png'))->toBeFalse();
 });
 
-test('normalizes backslashes before matching', function () {
-    $ignore = ignoreFile("docs/**\n");
+test('a backslash in a path is part of the name, not a directory separator', function () {
+    $ignore = ignoreFile("docs/**\n/assets/photo.png\n");
 
-    expect($ignore->ignores('docs\\shot.png'))->toBeTrue();
+    expect($ignore->ignores('docs/shot.png'))->toBeTrue()
+        ->and($ignore->ignores('docs\\shot.png'))->toBeFalse()
+        ->and($ignore->ignores('assets/photo.png'))->toBeTrue()
+        ->and($ignore->ignores('assets\\photo.png'))->toBeFalse();
+});
+
+test('a question mark in a pattern matches a backslash in a path', function () {
+    $ignore = ignoreFile("/assets?photo.png\n");
+
+    expect($ignore->ignores('assets\\photo.png'))->toBeTrue()
+        ->and($ignore->ignores('assets/photo.png'))->toBeFalse();
+});
+
+test('a backslash in a pattern escapes the next character', function () {
+    $ignore = ignoreFile("\\#1.png\nassets\\photo.png\n");
+
+    expect($ignore->ignores('#1.png'))->toBeTrue()
+        ->and($ignore->ignores('assets\\photo.png'))->toBeFalse()
+        ->and($ignore->ignores('assets/photo.png'))->toBeFalse();
 });
