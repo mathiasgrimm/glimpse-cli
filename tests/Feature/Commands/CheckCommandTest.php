@@ -496,6 +496,59 @@ describe('--fix', function () {
             ->and(json_decode((string) file_get_contents('scores.json'), true))->toBe(['version' => 1, 'images' => []]);
     })->with([true, false]);
 
+    test('a report covers its own run only', function () {
+        fakeAnalyze();
+        fakeTransform('optimize');
+        createImage('123', Images::jpg().'padding');
+
+        expect(Artisan::call('check', ['input' => '123', '--fix' => true, '--report' => 'first.json']))->toBe(0)
+            ->and(Artisan::call('check', ['input' => '123', '--fix' => true, '--threshold' => '99', '--report' => 'second.json']))->toBe(0)
+            ->and(json_decode((string) file_get_contents('first.json'), true)['images'][0]['file'])->toBe('123')
+            ->and(json_decode((string) file_get_contents('second.json'), true)['images'])->toBe([]);
+    });
+
+    test('leaves out an image that changed again through its other name', function () {
+        fakeAnalyze();
+        Http::fake(['*/v1/optimize' => Http::sequence()
+            ->push(fakeTransformResponse(overrides: ['output' => ['type' => 'BASE64', 'data' => base64_encode(Images::jpg().'x')]]))
+            ->push(fakeTransformResponse())]);
+        createImage('a.jpeg', Images::jpg().'padding');
+        link('a.jpeg', 'b.jpeg');
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--report' => 'scores.json']))->toBe(0);
+        $images = json_decode((string) file_get_contents('scores.json'), true)['images'];
+
+        expect(array_column($images, 'file'))->toBe(['b.jpeg'])
+            ->and($images[0]['before'])->toBe(hash('sha256', Images::jpg().'x'))
+            ->and($images[0]['after'])->toBe(hash_file('sha256', 'b.jpeg'));
+    });
+
+    test('never writes the scores into a file that took the place of the report', function () {
+        $path = createImage('photo.jpeg', Images::jpg().'padding');
+        createImage('other.txt', 'precious');
+        Http::fake(function (Request $request) {
+            if (str_ends_with($request->url(), '/analyze')) {
+                return Http::response(fakeAnalyzeResponse());
+            }
+
+            unlink('scores.json');
+            symlink('other.txt', 'scores.json');
+
+            return Http::response(fakeTransformResponse());
+        });
+
+        expect(Artisan::call('check', ['input' => $path, '--fix' => true, '--report' => 'scores.json']))->toBe(0)
+            ->and(file_get_contents('other.txt'))->toBe('precious');
+    });
+
+    test('leaves the report empty when the check fails before it changes images', function () {
+        Http::fake(['*/v1/analyze' => Http::response(['message' => 'Broken'], 500)]);
+        createImage('photo.jpeg');
+
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--report' => 'scores.json']))->toBe(1)
+            ->and(file_get_contents('scores.json'))->toBe('');
+    });
+
     test('refuses a report that it cannot create, before any request', function (array $options, string $message) {
         Http::fake();
         $path = createImage('photo.jpeg', Images::jpg().'padding');
@@ -734,9 +787,11 @@ describe('--fix', function () {
         }
         writeBaseline();
 
-        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--json' => true]))->toBe(1);
+        expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--report' => 'scores.json', '--json' => true]))->toBe(1);
         $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+        $scores = json_decode((string) file_get_contents('scores.json'), true, flags: JSON_THROW_ON_ERROR);
         expect($report['fixed'])->toBe(['a.jpeg'])
+            ->and(array_column($scores['images'], 'file'))->toBe(['a.jpeg'])
             ->and($report['failed'][0]['file'])->toBe('b.jpeg')
             ->and($report['failed'][0]['error'])->toContain('Optimization failed')
             ->and(file_get_contents(workspace().'/a.jpeg'))->toBe(Images::jpg())

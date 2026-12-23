@@ -52,7 +52,7 @@ class CheckCommand extends GlimpseCommand
             }
 
             if ($report !== null) {
-                $scores->create($report);
+                $scores->start($report);
             }
 
             $skipped = 0;
@@ -72,6 +72,7 @@ class CheckCommand extends GlimpseCommand
 
             if ($files === []) {
                 $kept = $this->saveSkips($skips, $carried, $skipsFrom);
+                $scores->finish([]);
 
                 $this->option('json')
                     ? $this->emitJson([], [], 0, $threshold, $skipped, keptSkips: $kept)
@@ -118,10 +119,7 @@ class CheckCommand extends GlimpseCommand
                 $kept = $this->saveSkips($skips, $carried, $skipsFrom);
 
                 $status = $this->fix($paths, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
-
-                if ($report !== null) {
-                    $scores->write($report, array_flip(array_map(Paths::normalize(...), $paths)));
-                }
+                $scores->finish($paths);
 
                 return $status;
             }

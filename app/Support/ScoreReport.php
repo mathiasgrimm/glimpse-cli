@@ -7,16 +7,50 @@ use MathiasGrimm\GlimpsePhp\ImageResult;
 
 /**
  * The quality scores of the images that a run optimized, for tools that show
- * them. Each entry carries the hash of both contents, so that a reader can
- * tell whether it is about the files at hand.
+ * them. The two hashes tell which bytes a score is about. The name is for
+ * people: bytes that are not valid UTF-8 are replaced in it.
  */
 class ScoreReport
 {
+    /** @var resource|null */
+    private $handle = null;
+
+    private string $file = '';
+
     /** @var array<string, array{before: string, after: string, ssimulacra2: float|null, psnr: float|null}> */
     private array $scores = [];
 
+    /**
+     * Create the file before any image changes, so that a path that cannot
+     * be written stops the run early. It never replaces a file, and stays
+     * open, so that the scores cannot end up in another one. It is empty
+     * until the run is over.
+     */
+    public function start(string $file): void
+    {
+        $handle = @fopen($file, 'x');
+
+        if ($handle === false) {
+            throw file_exists($file)
+                ? new ProtectedFileException("The report {$file} already exists.", $file)
+                : new ApiException("Could not write the report {$file}.");
+        }
+
+        $this->handle = $handle;
+        $this->file = $file;
+        $this->scores = [];
+    }
+
+    /**
+     * Remember the scores of an image that was just written. Does nothing
+     * without a report.
+     */
     public function add(string $path, string $before, ImageResult $result): void
     {
+        if ($this->handle === null) {
+            return;
+        }
+
         $this->scores[$path] = [
             'before' => hash('sha256', $before),
             'after' => hash('sha256', $result->bytes),
@@ -26,33 +60,24 @@ class ScoreReport
     }
 
     /**
-     * Claim the file before any image changes, so that a path that cannot be
-     * written stops the run early. An existing file is never replaced.
+     * An image that no longer has the scored bytes is left out: two names
+     * can lead to the same file, and the last write wins.
+     *
+     * @param  array<string, string>  $paths  The path of each image, by its reported name.
      */
-    public function create(string $file): void
+    public function finish(array $paths): void
     {
-        $handle = @fopen($file, 'x');
-
-        if ($handle === false) {
-            throw new ApiException(file_exists($file)
-                ? "The report {$file} already exists."
-                : "Could not write the report {$file}.");
+        if ($this->handle === null) {
+            return;
         }
 
-        fclose($handle);
-        $this->write($file, []);
-    }
-
-    /**
-     * @param  array<string, string>  $names  The name to report for each path.
-     */
-    public function write(string $file, array $names): void
-    {
         $images = [];
 
-        foreach ($names as $path => $name) {
-            if (isset($this->scores[$path])) {
-                $images[] = ['file' => $name] + $this->scores[$path];
+        foreach ($paths as $name => $path) {
+            $path = Paths::normalize($path);
+
+            if (isset($this->scores[$path]) && @hash_file('sha256', $path) === $this->scores[$path]['after']) {
+                $images[] = ['file' => (string) $name] + $this->scores[$path];
             }
         }
 
@@ -61,8 +86,12 @@ class ScoreReport
             JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR,
         ).PHP_EOL;
 
-        if (@file_put_contents($file, $json) !== strlen($json)) {
-            throw new ApiException("Could not write the report {$file}.");
+        $written = @fwrite($this->handle, $json) === strlen($json);
+        $written = @fclose($this->handle) && $written;
+        $this->handle = null;
+
+        if (! $written) {
+            throw new ApiException("Could not write the report {$this->file}.");
         }
     }
 }

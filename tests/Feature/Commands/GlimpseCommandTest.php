@@ -623,6 +623,7 @@ test('a refusal never prints into the image it protects', function (array $comma
         'taken target, convert' => [['convert', 'photo.png', '--format', 'jpg', '--in-place'], 'photo.jpg', sprintf($taken, 'photo.jpg')],
         'taken target, optimize' => [['optimize', 'photo.png', '--in-place'], 'photo.jpg', sprintf($taken, 'photo.jpg')],
         'taken explicit output' => [['optimize', 'photo.png', '--output', './photo.jpg'], 'photo.jpg', sprintf($taken, './photo.jpg')],
+        'taken report' => [['check', 'photo.png', '--fix', '--report', 'photo.jpg'], 'photo.jpg', 'The report photo.jpg already exists.'],
         'check --fix, STDOUT' => [['check', '/dev/fd/1', '--fix'], 'photo.jpg', sprintf($fix, '/dev/fd/1')],
         'check --fix, STDERR' => [['check', '/dev/fd/2', '--fix'], 'photo.jpg', sprintf($fix, '/dev/fd/2')],
     ];
