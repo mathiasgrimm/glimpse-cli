@@ -55,7 +55,8 @@ function checkRelease(string $version): void
 
 /**
  * The workflow that init writes calls the reusable workflows at the commit of
- * a stable release that exists on origin.
+ * a stable version tag on origin. It does not check that the tag has a
+ * published release.
  *
  * @param  array<string, string>  $refs  main and all version tags of origin
  */
@@ -107,7 +108,7 @@ function checkPins(array $refs): void
     }
 
     if ($newest !== $pinned) {
-        fwrite(STDERR, "Warning: init pins the workflows to $pinned, but $newest is released. Raise the pins in $file with a PR.\n");
+        fwrite(STDERR, "Warning: init pins the workflows to $pinned, but the newer stable tag $newest exists on origin. Raise the pins in $file with a PR.\n");
     }
 }
 

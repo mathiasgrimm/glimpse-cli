@@ -724,7 +724,6 @@ describe('dependabot', function () {
                   - 'mathiasgrimm/glimpse-cli*'
 
         YAML;
-    $entry = substr($template, strpos($template, '  - package'), -1);
 
     $pinned = [
         'optimize' => 'The workflow is pinned to a fixed version of Glimpse.',
@@ -784,13 +783,17 @@ describe('dependabot', function () {
         'without a workflow' => [[]],
     ]);
 
-    test('--dependabot works non-interactively next to a workflow that is kept', function () use ($template) {
+    test('--dependabot promises no Glimpse versions next to a workflow that is kept', function () use ($template) {
         chdirWorkspace();
-        $workflow = writeWorkflow();
+        $workflow = writeWorkflow("jobs:\n  a:\n    uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@v1\n");
 
         expect(Artisan::call('init', ['--dependabot' => true, '--no-interaction' => true]))->toBe(0)
-            ->and($output = Artisan::output())->toContain('. Dependabot opens a PR for new versions.', 'Commit .glimpseignore, .glimpse-baseline.json, and .github/dependabot.yml.')
+            ->and($output = Artisan::output())->toContain(
+                '. Dependabot checks your workflows once a week and opens PRs for actions that have an update.',
+                'Commit .glimpseignore, .glimpse-baseline.json, and .github/dependabot.yml.',
+            )
             ->and($output)->not->toContain('pinned')
+            ->and($output)->not->toContain('new versions')
             ->and(file_get_contents(workflowPath()))->toBe($workflow)
             ->and(file_get_contents(dependabotPath()))->toBe($template);
     });
@@ -807,45 +810,81 @@ describe('dependabot', function () {
         expect(file_exists(dependabotPath()))->toBeFalse();
     });
 
-    test('an existing file is never changed', function (string $name, string $content, array $options) use ($entry, $pinned) {
+    test('an existing path is kept without reading it', function (string $name, Closure $arrange, string ...$options) {
         chdirWorkspace();
         writeWorkflow();
         $path = workspace().'/.github/'.$name;
-        file_put_contents($path, $content);
+        $arrange($path);
+        $state = fn (): array => [
+            filetype($path),
+            is_link($path) ? readlink($path) : null,
+            filetype($path) === 'file' ? file_get_contents($path) : null,
+            glob(workspace().'/.github/*'),
+        ];
+        $before = $state();
 
-        // No question about Dependabot is expected.
-        $this->artisan('init', ['--workflow' => true, '--force' => true] + $options)
-            ->expectsConfirmation(INIT_SEED_QUESTION)
-            ->expectsOutputToContain(".github/{$name} already exists, kept.")
-            ->assertExitCode(0);
+        // Reading the pipe would block until this timeout.
+        $process = new Process([PHP_BINARY, base_path('glimpse'), 'init', '--no-ansi', '--workflow', '--force', ...$options], workspace());
+        $process->setInput("no\nyes\n");
+        $process->setTimeout(10);
+        $process->mustRun();
 
-        expect(file_get_contents($path))->toBe($content)
-            ->and(glob(workspace().'/.github/dependabot*'))->toBe([$path]);
+        $step = <<<'TEXT'
+            . The workflow is pinned to a fixed version of Glimpse. To get PRs for new versions, .github/NAME needs an entry for github-actions. If it has none, add these lines under updates:
+              - package-ecosystem: github-actions
+                directory: /
+                schedule:
+                  interval: weekly
+                groups:
+                  # One PR for all Glimpse workflows.
+                  glimpse:
+                    patterns:
+                      - 'mathiasgrimm/glimpse-cli*'
 
-        Artisan::call('init', ['--workflow' => true, '--force' => true, '--no-interaction' => true] + $options);
-        $output = Artisan::output();
-        $complete = str_contains($content, 'github-actions');
+            TEXT;
 
-        expect(file_get_contents($path))->toBe($content)
-            ->and(str_contains($output, $pinned['optimize'].' Dependabot opens a PR for new versions.'))->toBe($complete)
-            ->and(str_contains($output, $pinned['optimize']." To get a PR for new versions, add these lines under updates in .github/{$name}:\n{$entry}\n"))->toBe(! $complete)
-            ->and($output)->toContain('Commit .glimpseignore, .glimpse-baseline.json, and .github/workflows/glimpse.yml.');
+        expect($state())->toBe($before)
+            ->and($process->getOutput())->toContain(
+                ".github/{$name} already exists, kept.",
+                str_replace('NAME', $name, $step),
+                'Commit .glimpseignore, .glimpse-baseline.json, and .github/workflows/glimpse.yml.',
+            )
+            ->and($process->getOutput())->not->toContain(INIT_DEPENDABOT_QUESTION)
+            ->and($process->getOutput())->not->toContain('Dependabot opens');
     })->with(['dependabot.yml', 'dependabot.yaml'])->with([
-        'other updates' => ["version: 2\nupdates:\n  - package-ecosystem: composer\n"],
-        'actions' => ["version: 2\nupdates:\n  - package-ecosystem: github-actions\n"],
+        'Composer only, with a comment' => [fn (string $path) => file_put_contents($path, "version: 2\nupdates:\n  # github-actions later\n  - package-ecosystem: composer\n")],
+        'version updates switched off' => [fn (string $path) => file_put_contents($path, "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    open-pull-requests-limit: 0\n")],
+        'directory' => [fn (string $path) => mkdir($path)],
+        'link without a target' => [fn (string $path) => symlink('nowhere.yml', $path)],
+        'link to a named pipe' => [function (string $path) {
+            (new Process(['mkfifo', workspace().'/pipe']))->mustRun();
+            symlink(workspace().'/pipe', $path);
+        }],
     ])->with([
-        '--force' => [[]],
-        '--force and --dependabot' => [['--dependabot' => true]],
+        '--force' => [],
+        '--force and --dependabot' => ['--dependabot'],
     ]);
 
-    test('a link without a target counts as an existing file', function () {
+    test('an existing file is kept next to a workflow that is kept', function () {
         chdirWorkspace();
-        mkdir(workspace().'/.github');
-        symlink('nowhere.yml', dependabotPath());
+        writeWorkflow();
+        file_put_contents(dependabotPath(), "version: 2\n");
 
         expect(Artisan::call('init', ['--dependabot' => true, '--no-interaction' => true]))->toBe(0)
-            ->and(Artisan::output())->toContain('.github/dependabot.yml already exists, kept.')
-            ->and(file_exists(workspace().'/.github/nowhere.yml'))->toBeFalse();
+            ->and($output = Artisan::output())->toContain('. To get PRs for new versions, .github/dependabot.yml needs an entry for github-actions. If it has none, add these lines under updates:')
+            ->and($output)->not->toContain('pinned')
+            ->and(file_get_contents(dependabotPath()))->toBe("version: 2\n");
+    });
+
+    test('a .github that links out of the project is refused', function () {
+        chdirWorkspace();
+        $outside = $this->configHome.'/outside';
+        mkdir($outside, 0755, true);
+        symlink($outside, workspace().'/.github');
+
+        expect(Artisan::call('init', ['--dependabot' => true, '--no-interaction' => true]))->toBe(1)
+            ->and(Artisan::output())->toContain('/.github is a symbolic link')
+            ->and(scandir($outside))->toBe(['.', '..']);
     });
 
     test('the state does not leak between runs in the same process', function () {

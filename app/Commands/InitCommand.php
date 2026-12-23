@@ -21,7 +21,7 @@ class InitCommand extends Command
         {--update-baseline : Seed the baseline by scanning the current directory (runs analyze . --update-baseline)}
         {--workflow : Add the check and optimize GitHub Actions workflow without prompting}
         {--workflow-mode= : Workflow to add without prompting: check or optimize (default)}
-        {--dependabot : Create .github/dependabot.yml without prompting, for PRs that update the workflow}
+        {--dependabot : Create .github/dependabot.yml without prompting, for PRs that update your GitHub Actions}
         {--force : Recreate .glimpseignore from its template even when it exists; select a workflow with --workflow or --workflow-mode to also recreate it}';
 
     protected $description = 'Set up the current directory for glimpse: a starter .glimpseignore, the baseline, and optionally a CI workflow';
@@ -386,7 +386,9 @@ class InitCommand extends Command
 
     /**
      * Offer a Dependabot configuration that keeps the workflow up to date.
-     * An existing one is never changed, also not with --force.
+     * An existing one is never changed, also not with --force, and never
+     * read: it can be a link to something that blocks, and only Dependabot
+     * knows what its content means.
      */
     private function setUpDependabot(string $root): void
     {
@@ -401,7 +403,6 @@ class InitCommand extends Command
             'check' => 'The actions in the workflow are pinned to fixed versions. ',
             default => '',
         };
-        $updates = $pinned.'Dependabot opens a PR for new versions.';
 
         foreach (self::DEPENDABOT_PATHS as $path) {
             // A link counts too, even when its target does not exist.
@@ -410,9 +411,7 @@ class InitCommand extends Command
             }
 
             $this->line($path.' already exists, kept.');
-            $this->updateStep = str_contains((string) @file_get_contents($root.'/'.$path), 'github-actions')
-                ? $updates
-                : $pinned."To get a PR for new versions, add these lines under updates in {$path}:\n".self::DEPENDABOT_ENTRY;
+            $this->updateStep = $pinned."To get PRs for new versions, {$path} needs an entry for github-actions. If it has none, add these lines under updates:\n".self::DEPENDABOT_ENTRY;
 
             return;
         }
@@ -436,7 +435,10 @@ class InitCommand extends Command
         ScaffoldFile::write($root, self::DEPENDABOT_PATH, self::DEPENDABOT_TEMPLATE);
         $this->info('Created '.self::DEPENDABOT_PATH.'.');
         $this->dependabotWritten = true;
-        $this->updateStep = $updates;
+        // A workflow from an earlier run may follow v1, and then gets no PRs for 1.x.
+        $this->updateStep = $this->workflowWritten === null
+            ? 'Dependabot checks your workflows once a week and opens PRs for actions that have an update.'
+            : $pinned.'Dependabot opens a PR for new versions.';
     }
 
     /**

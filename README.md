@@ -71,8 +71,8 @@ for setup and details.
 
 `glimpse init` pins the optimization workflow to the exact commit of a release. The version is in the comment behind it. There are two ways to get new versions:
 
-- **Dependabot (recommended).** It opens a PR when there is a new version. You review it and decide when to merge. `glimpse init` offers to create `.github/dependabot.yml`. To create it later, run `glimpse init --dependabot`. An existing file is never changed.
-- **`@v1`.** In `.github/workflows/glimpse.yml`, replace everything after `@` with `v1` in both `uses` lines. You then get every new 1.x version automatically, without a review.
+- **Dependabot (recommended).** It looks for a new version once a week and opens a PR. You review it and decide when to merge. When there were several versions in that week, the PR goes straight to the newest one. `glimpse init` offers to create `.github/dependabot.yml`. To create it later, run `glimpse init --dependabot`. An existing file is never changed.
+- **`@v1`.** In `.github/workflows/glimpse.yml`, replace everything after `@` with `v1` in both `uses` lines. You then get new 1.x versions automatically, without a review. This happens when the maintainer moves the `v1` tag, after the release was tested.
 
 ## Documentation
 
@@ -132,7 +132,7 @@ For a prerelease, use a version such as `vX.Y.Z-rc.1` (`alpha`, `beta` or `rc`).
 
 `glimpse init` pins the workflows to a release. A build cannot contain its own commit, so the pin always names an earlier release. After each stable release, raise it with a PR: change both pins in `OPTIMIZE_TEMPLATE` in `app/Commands/InitCommand.php`, and the pin in `tests/Feature/OptimizeWorkflowTest.php`.
 
-`make release` stops when the two pins differ, when they have no `# vX.Y.Z` comment, or when they are not the commit of that tag on GitHub. When a newer stable release exists, it prints a warning and goes on.
+`make release` stops when the two pins differ, when they have no `# vX.Y.Z` comment, or when they are not the commit of that tag on GitHub. When a newer stable tag exists, it prints a warning and goes on. It only looks at the tags on GitHub, not at whether their releases are published.
 
 Repository rules protect `main` and the version tags.
 

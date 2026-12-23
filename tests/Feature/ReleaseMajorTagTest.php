@@ -505,7 +505,7 @@ test('a release is built and published without moving the major tag', function (
         ->and(str_contains($process->getOutput(), 'make update-major-tag VERSION='.$version))->toBe(! $prerelease);
 })->with([['v1.2.0', false], ['v1.2.0-rc.1', true]]);
 
-test('a release warns when init does not pin the newest stable release', function (array $tags, string $pinned, ?string $newest) {
+test('a release warns when init does not pin the newest stable tag', function (array $tags, string $pinned, ?string $newest) {
     foreach ($tags as $tag) {
         releaseGit('push', 'origin', "$this->current:refs/tags/$tag");
     }
@@ -521,7 +521,7 @@ test('a release warns when init does not pin the newest stable release', functio
     if ($newest === null) {
         expect($process->getErrorOutput())->not->toContain('Warning');
     } else {
-        expect($process->getErrorOutput())->toContain("Warning: init pins the workflows to $pinned, but $newest is released.");
+        expect($process->getErrorOutput())->toContain("Warning: init pins the workflows to $pinned, but the newer stable tag $newest exists on origin.");
     }
 })->with([
     'an older one' => [[], 'v1.0.0', 'v1.1.0'],
