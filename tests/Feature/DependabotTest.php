@@ -18,19 +18,19 @@ function actionPins(string $yaml): array
 test('Dependabot updates only the actions, weekly, in one PR and after a cooldown', function () {
     $config = Yaml::parseFile(base_path('.github/dependabot.yml'));
 
-    expect($config['version'])->toBe(2)
-        // One entry: no Composer updates.
-        ->and($config['updates'])->toHaveCount(1);
-
-    $update = $config['updates'][0];
-
-    expect($update['package-ecosystem'])->toBe('github-actions')
-        ->and($update['directory'])->toBe('/')
-        ->and($update['schedule']['interval'])->toBe('weekly')
-        ->and($update['cooldown'])->toBe(['default-days' => 7])
-        ->and(array_values($update['groups']))->toBe([['patterns' => ['*']]])
-        // Our own workflows stay at the major tag.
-        ->and($update['ignore'])->toBe([['dependency-name' => 'mathiasgrimm/glimpse-cli*']]);
+    // The whole file, because an added option can switch updates off.
+    expect($config)->toBe([
+        'version' => 2,
+        'updates' => [[
+            'package-ecosystem' => 'github-actions',
+            'directory' => '/',
+            'schedule' => ['interval' => 'weekly'],
+            'cooldown' => ['default-days' => 7],
+            'groups' => ['actions' => ['patterns' => ['*']]],
+            // Our own workflows stay at the major tag.
+            'ignore' => [['dependency-name' => 'mathiasgrimm/glimpse-cli*']],
+        ]],
+    ]);
 });
 
 test('the check-only template uses the same actions as ci.yml', function () {

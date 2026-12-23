@@ -135,7 +135,7 @@ For a prerelease, use a version such as `vX.Y.Z-rc.1` (`alpha`, `beta` or `rc`).
 
 `make release` stops when the two pins differ, when they have no `# vX.Y.Z` comment, or when they are not the commit of that tag on GitHub. When a newer stable tag exists, it prints a warning and goes on. It only looks at the tags on GitHub, not at whether their releases are published.
 
-Dependabot opens one PR a week with updates of the GitHub Actions in this repository. It does not see the check-only template in `app/Commands/InitCommand.php`, so a test fails on a PR that updates `actions/checkout` or `setup-php` until you copy the new pins from `ci.yml` to `WORKFLOW_TEMPLATE`.
+Dependabot looks for updates of the GitHub Actions once a week and puts them into one PR. A new release waits 7 days first. Dependabot does not see the check-only template in `app/Commands/InitCommand.php`, so a test fails on a PR that updates `actions/checkout` or `setup-php` until you copy the new pins from `ci.yml` to `WORKFLOW_TEMPLATE`.
 
 Repository rules protect `main` and the version tags.
 
