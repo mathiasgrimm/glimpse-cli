@@ -20,8 +20,8 @@ on:
 
 # One run at a time per destination branch, over both jobs. Waiting runs do not
 # start in a fixed order, so every run reads the current state first.
-# The group cannot use env, so it repeats the expression of BASE below. Its text
-# must also stay the same as in skip-image.yml.
+# The group cannot use env, so it repeats the expression of BASE below. For the
+# same branch it must have the same value as the group in skip-image.yml.
 concurrency:
   group: glimpse-optimize-${{ github.event.pull_request.base.ref || github.ref_name }}
   queue: max
@@ -53,6 +53,20 @@ jobs:
       sha: ${{ steps.original.outputs.sha }}
       changed: ${{ steps.handover.outputs.changed }}
     steps:
+      # The actions below trim their inputs like this, and would then work on
+      # another branch than the scripts and the queue.
+      - name: Check the name of the destination branch
+        shell: bash
+        run: |
+          node -e '
+            const name = process.env.BASE;
+            if (name !== name.trim()) {
+              const visible = JSON.stringify(name).replace(/\s/g, (space) => "\\u" + space.charCodeAt(0).toString(16).padStart(4, "0"));
+              console.log(`::error::The branch name ${visible.replaceAll("%", "%25")} starts or ends with a space character. Rename the branch.`);
+              process.exit(1);
+            }
+          '
+
       # The skips of the open PR are not on the destination branch yet. Any
       # failure here stops the run, because going on would undo them.
       - name: Read the open optimization PR

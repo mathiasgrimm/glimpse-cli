@@ -118,6 +118,14 @@ function resolveExpressions(string $value, array $context): string
 }
 
 /**
+ * The function of GitHub expressions with this name. It ignores case.
+ */
+function startsWith(?string $text, string $start): bool
+{
+    return str_starts_with(strtolower((string) $text), strtolower($start));
+}
+
+/**
  * What GitHub knows about an event for the given destination branch: a push to
  * it, or the merge of a pull request into it. A property that the event does
  * not have is null.
@@ -528,12 +536,9 @@ final class OptimizeRun
         if (! preg_match('/\b(always|success|failure|cancelled)\(\)/', $condition)) {
             $condition = "success() && ({$condition})";
         }
-        $code = preg_replace_callback("/'[^']*'|\w+\(\)|startsWith(?=\()|[a-z_]+(\.\w+)+/", function (array $match) use ($context): string {
+        $code = preg_replace_callback("/'[^']*'|\w+\(\)|[a-z_]+(\.\w+)+/", function (array $match) use ($context): string {
             if ($match[0][0] === "'") {
                 return $match[0];
-            }
-            if ($match[0] === 'startsWith') {
-                return 'str_starts_with';
             }
             expect(array_keys($context))->toContain($match[0]);
 
@@ -765,6 +770,7 @@ test('the reusable workflows run their steps in a safe order and never past a fa
     }
 })->with([
     ['optimize-images.yml', 'process', [
+        'Check the name of the destination branch',
         'Read the open optimization PR',
         'shivammathur/setup-php',
         'actions/checkout',
@@ -1037,6 +1043,36 @@ test('the optimization workflow does the same for a push and for a merged pull r
         ->and($run->pulls[0]['body'])->toContain("<!-- glimpse-source: {$source} -->");
 })->with(['push', 'pull_request_target'])->with(['main', 'release/1.x']);
 
+test('the optimization workflow refuses a branch name that the actions would trim', function (string $branch, ?string $shown) {
+    $step = workflowStep(workflow('optimize-images.yml'), 'Check the name of the destination branch');
+    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], env: ['BASE' => $branch]);
+    $process->run();
+
+    expect($process->getErrorOutput())->toBe('')
+        ->and($process->getOutput())->toBe($shown === null ? '' : "::error::The branch name {$shown} starts or ends with a space character. Rename the branch.\n")
+        ->and($process->getExitCode())->toBe($shown === null ? 0 : 1);
+})->with([
+    ['main', null],
+    ['release/1.x', null],
+    ["it's-\"100%\"-ação", null],
+    ["in\u{A0}side", null],
+    ["main\u{A0}", '"main\u00a0"'],
+    ["main\u{3000}", '"main\u3000"'],
+    ["main\u{FEFF}", '"main\ufeff"'],
+    ["\u{A0}main", '"\u00a0main"'],
+    ["100%0A::warning::\u{A0}", '"100%250A::warning::\u00a0"'],
+]);
+
+test('the optimization workflow stops before anything else at such a branch name', function (string $event) {
+    $run = optimizeRun();
+    $run->event = githubEvent($event, "main\u{A0}");
+    $run->run();
+
+    expect($run->results)->toBe(['process' => 'failure', 'publish' => 'skipped'])
+        ->and(array_keys($run->logs))->toBe(['Check the name of the destination branch'])
+        ->and($run->branches())->toBe(['main']);
+})->with(['push', 'pull_request_target']);
+
 test('the optimization workflow does nothing for any other event', function (array $event) {
     $run = optimizeRun();
     // The branch exists, so that nothing but the condition stops the run.
@@ -1055,6 +1091,7 @@ test('the optimization workflow does nothing for any other event', function (arr
     // GitHub then gives the default branch as the ref.
     'a deleted branch' => [githubEvent(changes: ['github.event.deleted' => true])],
     'a push to its own PR' => [githubEvent(branch: 'automation/glimpse-main')],
+    'a push to its own PR in other case' => [githubEvent(branch: 'Automation/Glimpse-main')],
     'a pull request closed without a merge' => [githubEvent('pull_request_target', changes: ['github.event.pull_request.merged' => false])],
     'a merged pull request with its own token' => [githubEvent('pull_request')],
     'a comment' => [githubEvent('pull_request_review_comment')],
@@ -1641,7 +1678,8 @@ test('the init template starts on a push to the listed branches and on a comment
     ])
         ->and(array_map(fn (array $job): string => $job['if'], $workflow['jobs']))->toBe([
             'optimize-images' => "github.event_name == 'push'",
-            'skip-image' => "github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'",
+            // The reusable workflow decides which command it is.
+            'skip-image' => "github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, 'glimpse ')",
         ])
         ->and(InitCommand::OPTIMIZE_TEMPLATE)->toContain("# List every branch whose images should be optimized.\n    branches: [main]\n");
 });
