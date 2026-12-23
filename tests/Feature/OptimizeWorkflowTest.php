@@ -258,7 +258,7 @@ final class OptimizeRun
     }
     $call = $words[0];
     file_put_contents($run['calls'], json_encode(['gh', $call, getenv('GH_TOKEN')])."\n", FILE_APPEND);
-    if (count($words) !== 1 || ($run['ghFails'] !== '' && str_contains($call, $run['ghFails']))) {
+    if (count($words) !== 1 || ($run['ghFails'] !== '' && str_contains(($method ?? 'GET').' '.$call, $run['ghFails']))) {
         fwrite(STDERR, "gh: Server Error (HTTP 500)\n");
         exit(1);
     }
@@ -1456,13 +1456,13 @@ test('the PR shows the scores of its images and links to Glimpse Compare', funct
         MD)
         // The blobs are those of the two commits that the page compares.
         ->and(json_decode(gzdecode(base64_decode($block[1])), true))
-        ->toBe([[$blob(Images::png()), $blob(wasteful(Images::png())), 91.24, 43.7]]);
+        ->toBe([[$blob(Images::png()), $blob(wasteful(Images::png())), 91.236, 43.7]]);
 
     $run->link();
     $link = '**[Compare the images before and after in Glimpse Compare](https://glimpseimg.com/compare#owner/repo/pull/7)**';
     expect($run->results['link'])->toBe('success')
         ->and($run->pulls[0]['body'])->toBe($link."\n\n".rtrim($body))
-        ->and(end($run->calls('gh')[0]))->toBe('process-token');
+        ->and(array_slice($run->calls('gh'), -2))->toBe([['gh', 'repos/owner/repo/pulls/7', 'link-token'], ['gh', 'repos/owner/repo/pulls/7', 'link-token']]);
 
     // Repeating the job adds nothing.
     $linked = $run->pulls[0]['body'];
@@ -1475,10 +1475,10 @@ test('the PR shows the scores of its images and links to Glimpse Compare', funct
     expect($run->run()->results)->toBe(['process' => 'success', 'publish' => 'skipped']);
 });
 
-test('a failed link leaves the PR as it is, and the job can be repeated', function () {
+test('a failed link leaves the PR as it is, and the job can be repeated', function (string $fails) {
     $run = optimizeRun()->run();
     $body = $run->pulls[0]['body'];
-    $run->ghFails = 'pulls/7';
+    $run->ghFails = $fails;
     $run->link();
     expect($run->results['link'])->toBe('failure')
         ->and($run->pulls[0]['body'])->toBe($body);
@@ -1488,6 +1488,19 @@ test('a failed link leaves the PR as it is, and the job can be repeated', functi
     $run->link();
     expect($run->results['link'])->toBe('success')
         ->and($run->pulls[0]['body'])->toContain('](https://glimpseimg.com/compare#owner/repo/pull/7)');
+})->with(['GET repos/owner/repo/pulls/7', 'PATCH repos/owner/repo/pulls/7']);
+
+test('an image that Git changes on its way into a commit has no scores', function () {
+    $run = optimizeRun();
+    $run->scores = ['images/photo.png' => [91.2, 43.7]];
+    $run->process();
+    // The line ending in the first bytes of every PNG is not one.
+    $run->commit(['.gitattributes' => "*.png text eol=lf\n"]);
+    $run->publish();
+
+    expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
+        ->and($run->pulls[0]['body'])->toContain('| <code>images/photo.png</code> | - | - |')
+        ->and($run->pulls[0]['body'])->not->toContain('glimpse-scores');
 });
 
 test('a run that closes the PR or opens none has nothing to link', function () {
@@ -1526,6 +1539,7 @@ test('the PR opens without scores when the report is unusable', function (Closur
 })->with([
     'missing' => [fn (string $file) => unlink($file), true],
     'not JSON' => [fn (string $file) => file_put_contents($file, '{'), true],
+    'another version' => [fn (string $file) => file_put_contents($file, str_replace('"version":1', '"version":2', file_get_contents($file))), true],
     'another shape' => [fn (string $file) => file_put_contents($file, '{"images":{"a":1}}'), true],
     'an entry that is null' => [fn (string $file) => file_put_contents($file, '{"images":[null]}'), true],
     'a link' => [function (string $file) {
@@ -1538,7 +1552,8 @@ test('the PR opens without scores when the report is unusable', function (Closur
 
 test('the PR lists images without a score first, then the lowest', function () {
     $described = describeImages([
-        ['path' => 'high.png', 'score' => 95, 'psnr' => 50],
+        // Shown as 90, but the page must not count it as 90 or more.
+        ['path' => 'high.png', 'score' => 89.999, 'psnr' => 50],
         ['path' => 'unknown.gif'],
         ['path' => 'same.png', 'score' => 100],
         ['path' => 'low.png', 'score' => -3.456, 'psnr' => 20.004, 'size' => 3 * 1024 ** 2, 'newSize' => 1024 ** 2],
@@ -1550,11 +1565,11 @@ test('the PR lists images without a score first, then the lowest', function () {
         '| <code>only-psnr.png</code> | - | 30.00 dB | 2.0 KB | 1.0 KB | 50.0% |',
         '| <code>unknown.gif</code> | - | - | 2.0 KB | 1.0 KB | 50.0% |',
         '| <code>low.png</code> | -3.46 | 20.00 dB | 3.0 MB | 1.0 MB | 66.7% |',
-        '| <code>high.png</code> | 95.00 | 50.00 dB | 2.0 KB | 1.0 KB | 50.0% |',
+        '| <code>high.png</code> | 90.00 | 50.00 dB | 2.0 KB | 1.0 KB | 50.0% |',
         '| <code>same.png</code> | 100.00 | no loss | 2.0 KB | 1.0 KB | 50.0% |',
     ])->and($described['body'])->toContain('**5 images, 2.0 MB smaller (66.6%).** SSIMULACRA2 scores: -3.46 to 100.00. 2 images have no SSIMULACRA2 score.')
         // An image without any score is left out, and counts as unscored on the page.
-        ->and(array_map(fn (array $row): array => array_slice($row, 2), $described['scores']))->toBe([[null, 30], [-3.46, 20], [95, 50], [100, null]]);
+        ->and(array_map(fn (array $row): array => array_slice($row, 2), $described['scores']))->toBe([[null, 30], [-3.456, 20.004], [89.999, 50], [100, null]]);
 });
 
 test('the PR only shows numbers that can be scores', function (mixed $score, mixed $psnr) {

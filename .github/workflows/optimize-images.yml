@@ -308,9 +308,14 @@ jobs:
               blob=${entry#* }
               before=$(sha256sum < "$path")
               after=$(sha256sum < "$file")
+              raw_blob=$(git hash-object --no-filters -- "$path")
               # Copy the bytes only, so that the file keeps its mode.
               cat "$file" > "$path"
               new_blob=$(git hash-object -- "$path")
+              # A Git filter commits other bytes than the scored ones.
+              if [[ "$raw_blob" != "${blob%% *}" || "$new_blob" != "$(git hash-object --no-filters -- "$path")" ]]; then
+                before=unscored
+              fi
               printf '%s %s %s %s %d %d %s\0' "${before%% *}" "${after%% *}" "${blob%% *}" "$new_blob" "$size" "$new_size" "$path" >> "$RUNNER_TEMP/applied"
               size=$new_size
               applied=$((applied + 1))
@@ -378,7 +383,7 @@ jobs:
           const BLOCK_LIMIT = 26000;
           const ROW_LIMIT = 500;
 
-          const number = (value, low, high) => typeof value === 'number' && value >= low && value <= high ? Math.round(value * 100) / 100 : null;
+          const number = (value, low, high) => typeof value === 'number' && value >= low && value <= high ? value : null;
           const scores = new Map();
           const applied = `${temp}/applied`;
           const lines = fs.existsSync(applied) ? fs.readFileSync(applied, 'utf8').split('\0').slice(0, -1) : [];
@@ -388,7 +393,11 @@ jobs:
               if (!fs.lstatSync(report).isFile()) {
                 throw new Error('not a file');
               }
-              for (const { before, after, ssimulacra2, psnr } of JSON.parse(fs.readFileSync(report, 'utf8')).images) {
+              const { version, images } = JSON.parse(fs.readFileSync(report, 'utf8'));
+              if (version !== 1 || !Array.isArray(images)) {
+                throw new Error('another format');
+              }
+              for (const { before, after, ssimulacra2, psnr } of images) {
                 scores.set(`${before} ${after}`, [number(ssimulacra2, -10000, 100), number(psnr, 0, 1000)]);
               }
             } catch {
