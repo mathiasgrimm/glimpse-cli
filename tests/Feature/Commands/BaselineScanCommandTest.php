@@ -103,3 +103,18 @@ test('a working directory with a backslash in its name uses its own baseline', f
         ->and(Artisan::output())->toContain('The 1 image is covered by the baseline.');
     Http::assertNothingSent();
 })->with(['analyze', 'check']);
+
+test('a working directory whose name ends in a backslash does not use the baseline of its sibling', function (string $command) {
+    $covered = createImage('project\\/covered.png');
+    createImage('project\\/new.png', Images::jpg());
+    writeBaseline(['covered.png' => baselineEntry($covered)], workspace().'/project\\');
+    writeBaseline(['new.png' => baselineEntry(createImage('project/new.png', Images::jpg()))], workspace().'/project');
+    chdirWorkspace(workspace().'/project\\');
+
+    Artisan::call($command, ['input' => '.', '--json' => true]);
+    $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+
+    expect($report['baseline_skipped'])->toBe(1)
+        ->and(array_column($report['files'], 'file'))->toBe(['new.png']);
+    Http::assertSentCount(1);
+})->with(['analyze', 'check']);

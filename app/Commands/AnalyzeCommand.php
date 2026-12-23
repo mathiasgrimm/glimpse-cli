@@ -74,7 +74,7 @@ class AnalyzeCommand extends GlimpseCommand
         }
 
         if ($this->option('json')) {
-            $this->line((string) json_encode($estimates, JSON_UNESCAPED_SLASHES));
+            $this->printJson($estimates);
 
             return self::SUCCESS;
         }
@@ -306,11 +306,11 @@ class AnalyzeCommand extends GlimpseCommand
      */
     private function emitBatchJson(array $rows, int $baselineSkipped): void
     {
-        $this->line((string) json_encode([
+        $this->printJson([
             'files' => $rows,
             'totals' => $this->totals($rows),
             'baseline_skipped' => $baselineSkipped,
-        ], JSON_UNESCAPED_SLASHES));
+        ]);
     }
 
     /**

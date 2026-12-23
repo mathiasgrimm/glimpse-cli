@@ -350,7 +350,7 @@ class CheckCommand extends GlimpseCommand
      */
     private function emitJson(array $offenders, array $failed, int $total, float $threshold, int $baselineSkipped, array $fixed = [], int $keptSkips = 0): void
     {
-        $this->line((string) json_encode([
+        $this->printJson([
             'threshold' => $threshold,
             'total' => $total,
             'needs_optimization' => count($offenders),
@@ -358,6 +358,6 @@ class CheckCommand extends GlimpseCommand
             'failed' => $failed,
             'baseline_skipped' => $baselineSkipped,
         ] + ($this->option('fix') ? ['fixed' => $fixed] : [])
-            + ($this->option('skips-from') === null ? [] : ['kept_skips' => $keptSkips]), JSON_UNESCAPED_SLASHES));
+            + ($this->option('skips-from') === null ? [] : ['kept_skips' => $keptSkips]));
     }
 }

@@ -13,13 +13,14 @@ test('root is the current working directory, whatever its name', function (strin
     chdirWorkspace(workspace().$directory);
 
     expect(Paths::root())->toBe(realpath(workspace()).$directory);
-})->with(['', '/my\\project']);
+})->with(['', '/my\\project', '/project\\']);
 
 test('canonical keeps a backslash in the name of a directory, existing or not', function () {
     chdirWorkspace(workspace().'/my\\project');
 
     expect(Paths::canonical('.'))->toBe(realpath(workspace()).'/my\\project')
-        ->and(Paths::canonical('/no/such\\directory/'))->toBe('/no/such\\directory');
+        ->and(Paths::canonical('/no/such\\directory/'))->toBe('/no/such\\directory')
+        ->and(Paths::canonical('/no/such\\/'))->toBe('/no/such\\');
 });
 
 test('contains accepts only paths strictly inside the directory', function () {
@@ -27,6 +28,8 @@ test('contains accepts only paths strictly inside the directory', function () {
         ->and(Paths::contains('/scan/root/', '/scan/root/sub/a.png'))->toBeTrue()
         ->and(Paths::contains('/scan\\root', '/scan\\root/a.png'))->toBeTrue()
         ->and(Paths::contains('/scan/root', '/scan/root\\a.png'))->toBeFalse()
+        ->and(Paths::contains('/scan/root\\', '/scan/root\\/a.png'))->toBeTrue()
+        ->and(Paths::contains('/scan/root\\', '/scan/root/a.png'))->toBeFalse()
         ->and(Paths::contains('/scan\\root', '/scan/root/a.png'))->toBeFalse()
         ->and(Paths::contains('/scan/root', '/scan/root'))->toBeFalse()
         ->and(Paths::contains('/scan/root', '/scan/rootbeer/a.png'))->toBeFalse()
@@ -39,7 +42,8 @@ test('relativePath strips the directory prefix and keeps the rest of the name', 
         ->and(Paths::relativePath('/scan/root/', '/scan/root/a.png'))->toBe('a.png')
         ->and(Paths::relativePath('/scan/root', '/scan/root/sub\\a.png'))->toBe('sub\\a.png')
         ->and(Paths::relativePath('/scan/root', '/scan/root/\\a.png'))->toBe('\\a.png')
-        ->and(Paths::relativePath('/scan\\root', '/scan\\root/a.png'))->toBe('a.png');
+        ->and(Paths::relativePath('/scan\\root', '/scan\\root/a.png'))->toBe('a.png')
+        ->and(Paths::relativePath('/scan/root\\', '/scan/root\\/a.png'))->toBe('a.png');
 });
 
 test('relativePath rejects a path outside the directory instead of mangling a key', function (string $path) {

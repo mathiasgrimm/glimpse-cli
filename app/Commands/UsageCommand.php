@@ -20,7 +20,7 @@ class UsageCommand extends GlimpseCommand
             $usage = $client->usage();
 
             if ($this->option('json')) {
-                $this->line((string) json_encode($this->toArray($usage), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+                $this->printJson($this->toArray($usage), JSON_PRETTY_PRINT);
 
                 return self::SUCCESS;
             }
