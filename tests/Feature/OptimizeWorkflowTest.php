@@ -1,6 +1,7 @@
 <?php
 
 use MathiasGrimm\GlimpseCli\Commands\InitCommand;
+use MathiasGrimm\GlimpseCli\Support\BaselineFile;
 use Symfony\Component\Process\Process;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Fixtures\Images;
@@ -527,6 +528,10 @@ final class OptimizeRun
             $entry = $this->git(['--literal-pathspecs', 'ls-files', '-s', '--', $path], $workspace);
             $this->published[$path] = ['mode' => substr($entry, 0, 6), 'contents' => file_get_contents($workspace.'/'.$path)];
         }
+        // The next run reads it, so it must never be published broken.
+        if (isset($this->published[BaselineFile::FILENAME])) {
+            BaselineFile::read($workspace.'/'.BaselineFile::FILENAME);
+        }
         $this->pulls = array_values(array_filter($this->pulls, fn (array $pull): bool => $pull['head'] !== ['ref' => $with['branch'], 'repo' => ['full_name' => 'owner/repo']]));
         if ($this->published === []) {
             $this->deleteBranch($with['branch']);
@@ -934,7 +939,7 @@ test('the optimization workflow publishes only the optimized images and the base
 
 test('the optimization workflow handles any file name and keeps file modes', function () {
     $names = [
-        "images/new\nline.png", "images/tab\there.png", 'images/"double" and \'single\'.png', '-rf.png', '--.png', 'images/ação ü 写真.png',
+        "images/new\nline.png", "images/tab\there.png", 'images/"double" and \'single\'.png', '-rf.png', '--.png', 'images/ação ü 写真 🏛️.png',
         'images/$(touch unsafe).png', 'images/star*.png', 'images/100% [a]?.png', 'images/UPPER.PNG', ' leading and trailing .png',
     ];
     $run = optimizeRun();
@@ -951,7 +956,9 @@ test('the optimization workflow handles any file name and keeps file modes', fun
     $run->publish();
 
     expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
-        ->and(array_keys($run->published))->toEqualCanonicalizing(['.glimpse-baseline.json', ...$names]);
+        ->and(array_keys($run->published))->toEqualCanonicalizing(['.glimpse-baseline.json', ...$names])
+        // Exactly as the CLI wrote it.
+        ->and($run->published['.glimpse-baseline.json']['contents'])->toBe(file_get_contents($run->artifactBaseline()));
     foreach ($names as $name) {
         expect($run->published[$name])->toBe(['mode' => $name === '-rf.png' ? '100755' : '100644', 'contents' => Images::png()]);
     }
@@ -1241,29 +1248,67 @@ test('the publish job refuses what it cannot trust', function (Closure $tamper, 
     'an entry for a file that is no image' => [fn (OptimizeRun $run) => $run->editBaseline(fn (array $files): array => $files + ['README.md' => ['size' => 7] + $files['images/photo.png']]), 'The new baseline has an entry that does not match a tracked image.'],
 ]);
 
-test('the publish job accepts only plain integers as sizes', function (string $size) {
+test('the publish job writes only what the CLI can read', function (string $search, string $replace) {
     $run = optimizeRun();
     $run->process();
-    $baseline = str_replace('"size": '.strlen(Images::png()).',', '"size": '.$size.',', file_get_contents($run->artifactBaseline()), $count);
-    file_put_contents($run->artifactBaseline(), $baseline);
+    $honest = file_get_contents($run->artifactBaseline());
+    file_put_contents($run->artifactBaseline(), str_replace($search, $replace, $honest, $count));
     $run->publish();
 
-    expect($count)->toBe(2)
-        ->and($run->results['publish'])->toBe('failure')
-        ->and(end($run->logs))->toContain('::error::The new baseline is not in the format of Glimpse.')
-        ->and($run->published)->toBeNull();
-})->with(['70.0', '7e1', '7E+1', '700e-1', '070', '-70', 'true', 'nan']);
+    expect($count)->toBeGreaterThan(0)
+        ->and($run->results['publish'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->published['.glimpse-baseline.json']['contents'])->toBe($honest);
+})->with([
+    'size 70.0' => ['"size": 70,', '"size": 70.0,'],
+    'size 7e1' => ['"size": 70,', '"size": 7e1,'],
+    'an extra key at the top' => ['"files": {', '"extra": "text", "files": {'],
+    'an extra key in an entry' => ['"size": 70,', '"size": 70, "extra": {"a": null},'],
+    'another layout' => ['    ', ' '],
+]);
 
-test('the publish job accepts any text inside the strings of a baseline', function () {
+test('the publish job repairs broken text in the _readme', function (string $text) {
     $run = optimizeRun();
-    $name = 'images/7e1 "070.5": -1.0, é.png';
-    $run->commit([$name => wasteful(Images::png())]);
-    $run->images[$name] = Images::png();
-    $run->run();
+    $run->process();
+    file_put_contents($run->artifactBaseline(), str_replace('Images already', $text, file_get_contents($run->artifactBaseline()), $count));
+    $run->publish();
+
+    expect($count)->toBe(1)
+        ->and($run->results['publish'])->toBe('success', implode("\n", $run->logs))
+        ->and($run->published['.glimpse-baseline.json']['contents'])->toContain('\ufffd')->not->toContain($text);
+})->with(['a lone surrogate' => '\uDC00', 'invalid UTF-8' => "\xFF"]);
+
+test('the publish job adds no _readme of its own', function () {
+    $run = optimizeRun();
+    $run->process();
+    $baseline = json_decode(file_get_contents($run->artifactBaseline()), true);
+    unset($baseline['_readme']);
+    file_put_contents($run->artifactBaseline(), json_encode($baseline));
+    $run->publish();
 
     expect($run->results['publish'])->toBe('success', implode("\n", $run->logs))
-        ->and($run->published)->toHaveKey($name);
+        ->and(json_decode($run->published['.glimpse-baseline.json']['contents'], true))->toBe($baseline);
 });
+
+test('the publish job refuses values that the CLI does not write', function (string $search, string $replace, string $message) {
+    $run = optimizeRun();
+    $run->process();
+    file_put_contents($run->artifactBaseline(), preg_replace($search, $replace, file_get_contents($run->artifactBaseline()), 1, $count));
+    $run->publish();
+
+    expect($count)->toBe(1)
+        ->and($run->results['publish'])->toBe('failure')
+        ->and(end($run->logs))->toContain('::error::The new baseline '.$message)
+        ->and($run->published)->toBeNull();
+})->with([
+    'size 70.5' => ['/"size": 70/', '"size": 70.5', 'is not in the format of Glimpse.'],
+    'a negative size' => ['/"size": 70/', '"size": -70', 'is not in the format of Glimpse.'],
+    'a lone surrogate in a key' => ['/photo\.png/', '\\uDC00.png', 'has an entry that does not match a tracked image.'],
+    'invalid UTF-8 in a key' => ['/photo\.png/', "\xFF.png", 'has an entry that does not match a tracked image.'],
+    'a _readme of text' => ['/"_readme": \[[^]]*\]/', '"_readme": "text"', 'has an unknown _readme.'],
+    'a _readme of null' => ['/"_readme": \[[^]]*\]/', '"_readme": null', 'has an unknown _readme.'],
+    'a _readme with keys' => ['/"_readme": \[[^]]*\]/', '"_readme": {"a": "text"}', 'has an unknown _readme.'],
+    'a _readme with a number' => ['/"_readme": \[[^]]*\]/', '"_readme": ["text", 1]', 'has an unknown _readme.'],
+]);
 
 test('the publish job stops at a baseline that is not JSON', function (string $contents) {
     $run = optimizeRun();

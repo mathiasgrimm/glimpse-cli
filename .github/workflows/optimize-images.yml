@@ -302,12 +302,6 @@ jobs:
           if [[ ! -f "$received" || -L "$received" || -L .glimpse-baseline.json ]]; then
             refuse 'The baseline is not a regular file.'
           fi
-          # To jq, 70.0 and 7e1 are integers too, but not to the CLI. So look at
-          # the text: outside of strings, every number must be a plain integer.
-          rest=$(LC_ALL=C sed -E 's/"([^"\\]|\\.)*"//g' "$received")
-          if LC_ALL=C grep -Eq '[^][{}:,[:space:]0-9]|(^|[^0-9])0[0-9]' <<< "$rest"; then
-            refuse 'The new baseline is not in the format of Glimpse.'
-          fi
 
           original="$RUNNER_TEMP/original-baseline.json"
           echo '{"files":{}}' > "$original"
@@ -315,18 +309,20 @@ jobs:
             cp .glimpse-baseline.json "$original"
           fi
           problem=$(jq -nr --slurpfile old "$original" --slurpfile new "$received" --rawfile sizes "$RUNNER_TEMP/sizes" '
-            def valid: type == "object" and (.size | type == "number") and (.xxh128 | type == "string") and (.via | type == "string");
+            def valid: type == "object" and (.size | type == "number" and . == floor and . >= 0) and (.xxh128 | type == "string") and (.via | type == "string");
             ($old[0].files // {} | if . == [] then {} else . end) as $before
             | $new[0].files as $after
             | ($sizes | split("\u0000")[:-1] | map({key: .[index(" ") + 1:], value: (.[:index(" ")] | tonumber)}) | from_entries) as $size
             | if ($new | length) != 1 or ($after | type) != "object" or any($after[]; valid | not) then "is not in the format of Glimpse"
+              elif $new[0] | has("_readme") and (._readme | type != "array" or any(type != "string")) then "has an unknown _readme"
               elif ($before | keys) - ($after | keys) != [] then "lost an entry"
               elif any($after | to_entries[]; .value != $before[.key] and .value.size != $size[.key]) then "has an entry that does not match a tracked image"
               else empty end')
           if [[ -n "$problem" ]]; then
             refuse "The new baseline $problem."
           fi
-          cat "$received" > .glimpse-baseline.json
+          # Write only the values checked above, in the format of the CLI.
+          jq -a --indent 4 '{_readme, files: (.files | map_values({size: (.size | floor), xxh128, via}))} | del(._readme | nulls)' "$received" > .glimpse-baseline.json
 
       # The PR step replaces the branch. A skip added since it was read would be lost.
       - name: Verify that the PR branch did not move
