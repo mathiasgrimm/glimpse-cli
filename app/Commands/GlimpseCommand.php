@@ -299,6 +299,10 @@ abstract class GlimpseCommand extends Command
                 $payload['psnr'] = $result->psnr;
             }
 
+            if ($result->ssimulacra2 !== null) {
+                $payload['ssimulacra2'] = $result->ssimulacra2;
+            }
+
             $path === '-'
                 ? fwrite(STDERR, json_encode($payload, JSON_UNESCAPED_SLASHES).PHP_EOL)
                 : $this->printJson($payload);
@@ -307,13 +311,14 @@ abstract class GlimpseCommand extends Command
         }
 
         $summary = sprintf(
-            'Wrote %s (%s, %s, %dx%d%s)',
+            'Wrote %s (%s, %s, %dx%d%s%s)',
             $path === '-' ? 'stdout' : $path,
             $result->mimeType,
             $this->humanSize($result->size),
             $result->width,
             $result->height,
             $result->psnr === null ? '' : sprintf(', PSNR %.2F dB', $result->psnr), // %.2F is locale-independent; %.2f would print a comma under some locales
+            $result->ssimulacra2 === null ? '' : sprintf(', SSIMULACRA2 %.2F', $result->ssimulacra2),
         );
 
         $path === '-' ? fwrite(STDERR, $summary.PHP_EOL) : $this->info($summary);

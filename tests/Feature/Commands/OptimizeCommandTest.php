@@ -34,6 +34,17 @@ test('appends the psnr to the summary when the API reports one', function () {
         ->assertExitCode(0);
 });
 
+test('reports the SSIMULACRA2 score in both outputs', function () {
+    fakeTransform('optimize', 'jpg', ['psnr' => 43.75, 'ssimulacra2' => 91.2]);
+
+    $this->artisan('optimize', ['input' => createImage('photo.png')])
+        ->expectsOutputToContain('1280x720, PSNR 43.75 dB, SSIMULACRA2 91.20)')
+        ->assertExitCode(0);
+
+    expect(Artisan::call('optimize', ['input' => createImage('other.png'), '--json' => true]))->toBe(0)
+        ->and(json_decode(Artisan::output(), true))->toMatchArray(['psnr' => 43.75, 'ssimulacra2' => 91.2]);
+});
+
 test('--in-place overwrites the input file without --force', function () {
     fakeTransform('optimize', 'png');
 
