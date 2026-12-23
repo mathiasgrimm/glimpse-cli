@@ -6,6 +6,7 @@ use MathiasGrimm\GlimpseCli\Commands\InitCommand;
 use MathiasGrimm\GlimpseCli\Support\BaselineFile;
 use MathiasGrimm\GlimpseCli\Support\IgnoreFile;
 use Symfony\Component\Process\Process;
+use Symfony\Component\Yaml\Yaml;
 
 // Raw Artisan::call('init') runs must pass --no-interaction. Interactivity
 // follows the suite's stdin, so on a TTY the seed and workflow confirms
@@ -19,12 +20,14 @@ const INIT_WORKFLOW_QUESTION = 'Which GitHub Actions workflow would you like?';
 
 const INIT_WORKFLOW_CHOICES = ['Check and optimize', 'Check only', 'No workflow'];
 
-const INIT_EMPTY_BASELINE_WARNING = 'The baseline is empty. After the next PR merges, automatic optimization will process all images reported by check and open a PR.';
+const INIT_EMPTY_BASELINE_WARNING = 'The baseline is empty. After the next push to main, automatic optimization will process all images reported by check and open a PR.';
 
 function ignorePath(): string
 {
     return workspace().'/'.IgnoreFile::FILENAME;
 }
+
+const INIT_ASSUMED_BRANCH = 'Git has no record of the default branch of origin, so the workflow lists main. Change it there if yours has another name.';
 
 function workflowPath(): string
 {
@@ -46,6 +49,22 @@ function writeWorkflow(string $content = "custom: workflow\n", ?string $director
     file_put_contents($path, $content);
 
     return $content;
+}
+
+/**
+ * Make the test workspace a clone of a repository with this default branch.
+ */
+function cloneWorkspace(string $defaultBranch): void
+{
+    $origin = test()->configHome.'/origin';
+    $git = ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com'];
+    foreach ([
+        ['init', '--quiet', '--initial-branch='.$defaultBranch, $origin],
+        ['-C', $origin, 'commit', '--quiet', '--allow-empty', '--message=A commit'],
+        ['clone', '--quiet', $origin, workspace()],
+    ] as $arguments) {
+        (new Process([...$git, ...$arguments], test()->configHome, ['GIT_CONFIG_GLOBAL' => '/dev/null']))->mustRun();
+    }
 }
 
 test('scaffolds the starter ignore file and an empty baseline with zero prerequisites', function () {
@@ -516,6 +535,128 @@ describe('workflow scaffolding', function () {
             ->and(baselineFiles())->toBe([]);
     });
 
+});
+
+describe('the branch of the optimize workflow', function () {
+    beforeEach(function () {
+        mkdir($this->configHome);
+        Http::fake();
+    });
+
+    test('is the default branch of origin', function (string $branch, string $list, ?string $pattern = null) {
+        cloneWorkspace($branch);
+        chdirWorkspace();
+
+        expect(Artisan::call('init', ['--workflow' => true, '--no-interaction' => true]))->toBe(0);
+
+        $output = Artisan::output();
+        $workflow = (string) file_get_contents(workflowPath());
+
+        expect($workflow)->toBe(str_replace('[main]', $list, InitCommand::OPTIMIZE_TEMPLATE))
+            ->and(Yaml::parse($workflow)['on']['push'])->toBe(['branches' => [$pattern ?? $branch]])
+            ->and($output)->toContain("After the next push to {$branch}, automatic optimization")
+            ->and($output)->toContain("The workflow runs on pushes to {$branch}. To optimize other branches too, add them to branches in ".InitCommand::WORKFLOW_PATH.'. Each listed branch needs this file.')
+            ->and($output)->not->toContain(INIT_ASSUMED_BRANCH);
+        Http::assertNothingSent();
+    })->with([
+        ['main', '[main]'],
+        ['trunk', '[trunk]'],
+        ['release/v1.x_y-z', '[release/v1.x_y-z]'],
+        // Not text in YAML without quotes.
+        ['2026', "['2026']"],
+        ['1.0', "['1.0']"],
+        ['1e3', "['1e3']"],
+        ['true', "['true']"],
+        ['false', "['false']"],
+        ['yes', "['yes']"],
+        ['no', "['no']"],
+        ['off', "['off']"],
+        ['y', "['y']"],
+        ['N', "['N']"],
+        ['Null', "['Null']"],
+        ['on', "['on']"],
+        // Not one item, or not an item at all, without quotes.
+        ['a,b', "['a,b']"],
+        ['a]b', "['a]b']"],
+        ['{a}', "['{a}']"],
+        ['a{b}', "['a{b}']"],
+        ['#1', "['#1']"],
+        ['&a', "['&a']"],
+        ['%a', "['%a']"],
+        ['@a', "['@a']"],
+        ['"a"', "['\"a\"']"],
+        ["it's", "['it''s']"],
+        ['ação', "['ação']"],
+        // Not console formatting either.
+        ['release<info>v2</info>', "['release<info>v2</info>']"],
+        // GitHub reads these characters as patterns without a backslash.
+        ['c++', "['c\\+\\+']", 'c\\+\\+'],
+        ['!a', "['\\!a']", '\\!a'],
+        ['a!b', "['a\\!b']", 'a\\!b'],
+    ]);
+
+    test('is also used when --force replaces an older workflow', function () {
+        cloneWorkspace('trunk');
+        chdirWorkspace();
+        writeWorkflow();
+
+        expect(Artisan::call('init', ['--workflow' => true, '--force' => true, '--no-interaction' => true]))->toBe(0)
+            ->and(Artisan::output())->toContain('The workflow runs on pushes to trunk.')
+            ->and((string) file_get_contents(workflowPath()))->toBe(str_replace('[main]', '[trunk]', InitCommand::OPTIMIZE_TEMPLATE));
+    });
+
+    test('is main when Git does not know the default branch of origin', function (Closure $arrange) {
+        cloneWorkspace('trunk');
+        chdirWorkspace();
+        $arrange(fn (string ...$arguments) => (new Process(['git', ...$arguments], workspace()))->mustRun());
+
+        expect(Artisan::call('init', ['--workflow' => true, '--no-interaction' => true]))->toBe(0)
+            ->and(Artisan::output())->toContain('The workflow runs on pushes to main.', INIT_ASSUMED_BRANCH)
+            ->and((string) file_get_contents(workflowPath()))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
+    })->with([
+        'no record of it' => [fn (Closure $git) => $git('remote', 'set-head', 'origin', '--delete')],
+        'no origin' => [fn (Closure $git) => $git('remote', 'remove', 'origin')],
+        'another remote' => [fn (Closure $git) => $git('remote', 'rename', 'origin', 'upstream')],
+    ]);
+
+    test('is main when Git cannot run', function (array $options, array $env) {
+        cloneWorkspace('trunk');
+        // With a fixed version, as in the PHAR: the source asks Git for it.
+        $script = <<<'PHP'
+        [, $root] = $argv;
+        require $root.'/vendor/autoload.php';
+        $app = require $root.'/bootstrap/app.php';
+        $app->afterBootstrapping(LaravelZero\Framework\Bootstrap\CoreBindings::class, fn () => $app->bind('git.version', fn () => 'test'));
+        exit($app->make(Illuminate\Contracts\Console\Kernel::class)->handle(
+            new Symfony\Component\Console\Input\ArgvInput(['glimpse', 'init', '--workflow', '--no-interaction']),
+            new Symfony\Component\Console\Output\ConsoleOutput,
+        ));
+        PHP;
+        $process = new Process([PHP_BINARY, ...$options, '-r', $script, base_path()], workspace(), $env);
+        $process->run();
+
+        expect($process->getExitCode())->toBe(0, $process->getOutput().$process->getErrorOutput())
+            ->and($process->getOutput())->toContain('The workflow runs on pushes to main.', INIT_ASSUMED_BRANCH)
+            ->and($process->getErrorOutput())->toBe('')
+            ->and((string) file_get_contents(workflowPath()))->toBe(InitCommand::OPTIMIZE_TEMPLATE);
+    })->with([
+        'not installed' => [[], ['PATH' => '/nowhere']],
+        'PHP may not start it' => [['-d', 'disable_functions=proc_open'], []],
+    ]);
+
+    test('is named in the prompt, and the check-only workflow stays as it is', function (string $branch) {
+        cloneWorkspace($branch);
+        chdirWorkspace();
+
+        $this->artisan('init')
+            ->expectsConfirmation(INIT_SEED_QUESTION)
+            ->expectsOutputToContain("Check and optimize: after a push to {$branch}, open an optimization PR.")
+            ->expectsChoice(INIT_WORKFLOW_QUESTION, 'Check only', INIT_WORKFLOW_CHOICES)
+            ->doesntExpectOutputToContain('The workflow runs on pushes to')
+            ->assertExitCode(0);
+
+        expect((string) file_get_contents(workflowPath()))->toBe(InitCommand::WORKFLOW_TEMPLATE);
+    })->with(['trunk', 'release<info>v2</info>']);
 });
 
 describe('empty baseline warning', function () {

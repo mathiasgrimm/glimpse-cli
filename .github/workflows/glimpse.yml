@@ -1,8 +1,9 @@
 name: Automatic image optimization by Glimpse
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    # List every branch whose images should be optimized.
+    branches: [main]
   pull_request_review_comment:
     types: [created]
 
@@ -14,11 +15,11 @@ permissions:
 # "Allow GitHub Actions to create and approve pull requests".
 jobs:
   optimize-images:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    if: github.event_name == 'push'
     uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@v1
     secrets:
       GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }} # Optional
 
   skip-image:
-    if: github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'
+    if: github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, 'glimpse ')
     uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@v1

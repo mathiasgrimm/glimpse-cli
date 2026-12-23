@@ -20,17 +20,29 @@ on:
 
 # One run at a time per destination branch, over both jobs. Waiting runs do not
 # start in a fixed order, so every run reads the current state first.
+# The group cannot use env, so it repeats the expression of BASE below. For the
+# same branch it must have the same value as the group in skip-image.yml.
 concurrency:
-  group: glimpse-optimize-${{ github.event.pull_request.base.ref }}
+  group: glimpse-optimize-${{ github.event.pull_request.base.ref || github.ref_name }}
   queue: max
   cancel-in-progress: false
+
+# The destination branch: the base of a merged pull request, or the pushed
+# branch. The base comes first, because for pull_request_target ref_name is the
+# default branch.
+env:
+  BASE: ${{ github.event.pull_request.base.ref || github.ref_name }}
 
 permissions: {}
 
 jobs:
   # Handles the images and the CLI with a token that can only read.
   process:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # A push to a branch, but not to one of its own PRs, or a merged PR for
+    # callers that still use pull_request_target.
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'branch' && github.event.deleted == false && !startsWith(github.ref_name, 'automation/glimpse-'))
+      || (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)
     permissions:
       contents: read
       pull-requests: read
@@ -41,6 +53,20 @@ jobs:
       sha: ${{ steps.original.outputs.sha }}
       changed: ${{ steps.handover.outputs.changed }}
     steps:
+      # The actions below trim their inputs like this, and would then work on
+      # another branch than the scripts and the queue.
+      - name: Check the name of the destination branch
+        shell: bash
+        run: |
+          node -e '
+            const name = process.env.BASE;
+            if (name !== name.trim()) {
+              const visible = JSON.stringify(name).replace(/\s/g, (space) => "\\u" + space.charCodeAt(0).toString(16).padStart(4, "0"));
+              console.log(`::error::The branch name ${visible.replaceAll("%", "%25")} starts or ends with a space character. Rename the branch.`);
+              process.exit(1);
+            }
+          '
+
       # The skips of the open PR are not on the destination branch yet. Any
       # failure here stops the run, because going on would undo them.
       - name: Read the open optimization PR
@@ -48,7 +74,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.pull_request.base.ref }}
         run: |
           branch="automation/glimpse-$BASE"
           head=$(gh api graphql \
@@ -107,7 +132,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/${{ github.event.pull_request.base.ref }}
+          ref: refs/heads/${{ env.BASE }}
           persist-credentials: false
 
       - name: Remember the original commit
@@ -203,7 +228,7 @@ jobs:
       # With some history, because the branch may have moved in the meantime.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/${{ github.event.pull_request.base.ref }}
+          ref: refs/heads/${{ env.BASE }}
           fetch-depth: 100
           persist-credentials: false
 
@@ -329,7 +354,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.pull_request.base.ref }}
           EXPECTED: ${{ needs.process.outputs.head }}
         run: |
           head=$(gh api graphql \
@@ -347,8 +371,8 @@ jobs:
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          base: ${{ github.event.pull_request.base.ref }}
-          branch: automation/glimpse-${{ github.event.pull_request.base.ref }}
+          base: ${{ env.BASE }}
+          branch: automation/glimpse-${{ env.BASE }}
           title: Optimize images
           commit-message: Optimize images
           body: |
