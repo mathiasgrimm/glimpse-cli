@@ -541,11 +541,17 @@ describe('--fix', function () {
             ->and(file_get_contents('other.txt'))->toBe('precious');
     });
 
-    test('leaves the report empty when the check fails before it changes images', function () {
-        Http::fake(['*/v1/analyze' => Http::response(['message' => 'Broken'], 500)]);
-        createImage('photo.jpeg');
+    test('leaves the report of a failed check empty, also when a later one succeeds', function () {
+        Http::fake([
+            '*/v1/analyze' => Http::sequence()->push(['message' => 'Broken'], 500)->push(fakeAnalyzeResponse()),
+            '*/v1/optimize' => Http::response(fakeTransformResponse()),
+        ]);
+        $path = createImage('photo.jpeg', Images::jpg().'padding');
 
         expect(Artisan::call('check', ['input' => '.', '--fix' => true, '--report' => 'scores.json']))->toBe(1)
+            ->and(file_get_contents('scores.json'))->toBe('')
+            ->and(Artisan::call('check', ['input' => $path, '--fix' => true]))->toBe(0)
+            ->and(file_get_contents($path))->toBe(Images::jpg())
             ->and(file_get_contents('scores.json'))->toBe('');
     });
 
@@ -562,6 +568,7 @@ describe('--fix', function () {
     })->with([
         'without --fix' => [['--report' => 'scores.json'], '--report requires --fix.'],
         'without a file' => [['--report' => '', '--fix' => true], '--report requires a file.'],
+        'the baseline' => [['--report' => './.Glimpse-baseline.json', '--fix' => true], '--report cannot be .glimpse-baseline.json.'],
         'an existing file' => [['--report' => 'taken.json', '--fix' => true], 'The report taken.json already exists.'],
         'a missing directory' => [['--report' => 'no/scores.json', '--fix' => true], 'Could not write the report no/scores.json.'],
     ]);

@@ -87,11 +87,21 @@ class ScoreReport
         ).PHP_EOL;
 
         $written = @fwrite($this->handle, $json) === strlen($json);
-        $written = @fclose($this->handle) && $written;
-        $this->handle = null;
 
-        if (! $written) {
+        if (! $this->close() || ! $written) {
             throw new ApiException("Could not write the report {$this->file}.");
         }
+    }
+
+    /**
+     * End the report, also when the run failed: a later command must not
+     * write into it.
+     */
+    public function close(): bool
+    {
+        $closed = $this->handle === null || @fclose($this->handle);
+        $this->handle = null;
+
+        return $closed;
     }
 }

@@ -31,105 +31,114 @@ class CheckCommand extends GlimpseCommand
 
     public function handle(Client $client, SampleProbe $probe, ScoreReport $scores): int
     {
-        return $this->runGuarded(function () use ($client, $probe, $scores) {
-            $threshold = $this->threshold();
-            $quality = $this->intOption('quality');
+        try {
+            return $this->runGuarded(function () use ($client, $probe, $scores) {
+                $threshold = $this->threshold();
+                $quality = $this->intOption('quality');
 
-            if ($quality !== null && ! $this->option('fix')) {
-                throw new ApiException('--quality requires --fix.');
-            }
-
-            $skipsFrom = $this->fixOption('skips-from');
-            $report = $this->fixOption('report');
-            $input = $this->inputArgument();
-
-            [$dir, $files] = $this->collect($input);
-
-            // Optimizing writes to a descriptor directly, without a copy of
-            // the old content to put back when the write fails.
-            if ($this->option('fix') && Paths::isDescriptor($input)) {
-                throw new ProtectedFileException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.", $input);
-            }
-
-            if ($report !== null) {
-                $scores->start($report);
-            }
-
-            $skipped = 0;
-            $skips = $skipsFrom === null ? null : $this->loadSkips($skipsFrom, $input);
-            $carried = [];
-
-            if (is_dir($input)) {
-                $root = Paths::root();
-                $baseline = BaselineFile::load($root);
-
-                if ($skips !== null) {
-                    $carried = $this->carrySkips($baseline, $skips, $root, $input, $files);
+                if ($quality !== null && ! $this->option('fix')) {
+                    throw new ApiException('--quality requires --fix.');
                 }
 
-                [$files, $skipped] = $this->partitionByBaseline($baseline, $root, $input, $files);
-            }
+                $skipsFrom = $this->fixOption('skips-from');
+                $report = $this->fixOption('report');
+                $input = $this->inputArgument();
 
-            if ($files === []) {
-                $kept = $this->saveSkips($skips, $carried, $skipsFrom);
-                $scores->finish([]);
+                [$dir, $files] = $this->collect($input);
+
+                // Optimizing writes to a descriptor directly, without a copy of
+                // the old content to put back when the write fails.
+                if ($this->option('fix') && Paths::isDescriptor($input)) {
+                    throw new ProtectedFileException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.", $input);
+                }
+
+                // The baseline is written during the run, over the report.
+                if ($report !== null && strcasecmp(basename($report), BaselineFile::FILENAME) === 0) {
+                    throw new ApiException('--report cannot be '.BaselineFile::FILENAME.'.');
+                }
+
+                if ($report !== null) {
+                    $scores->start($report);
+                }
+
+                $skipped = 0;
+                $skips = $skipsFrom === null ? null : $this->loadSkips($skipsFrom, $input);
+                $carried = [];
+
+                if (is_dir($input)) {
+                    $root = Paths::root();
+                    $baseline = BaselineFile::load($root);
+
+                    if ($skips !== null) {
+                        $carried = $this->carrySkips($baseline, $skips, $root, $input, $files);
+                    }
+
+                    [$files, $skipped] = $this->partitionByBaseline($baseline, $root, $input, $files);
+                }
+
+                if ($files === []) {
+                    $kept = $this->saveSkips($skips, $carried, $skipsFrom);
+                    $scores->finish([]);
+
+                    $this->option('json')
+                        ? $this->emitJson([], [], 0, $threshold, $skipped, keptSkips: $kept)
+                        : $this->info($skipped > 0
+                            ? $this->allCoveredMessage($skipped)
+                            : "No images found in {$input}.");
+
+                    return self::SUCCESS;
+                }
+
+                $bar = $this->option('json') ? null : $this->output->createProgressBar(count($files));
+                $bar?->start();
+
+                $rows = [];
+                $paths = [];
+
+                try {
+                    foreach ($files as $path) {
+                        $rows[] = $row = $this->analyzeFile($client, $probe, $dir, $path, target: null, quality: null);
+                        $paths[(string) $row['file']] = $path;
+                        $bar?->advance();
+                    }
+
+                    $bar?->finish();
+                } finally {
+                    // An aborting exception (auth, rate limit, forbidden) must
+                    // not leave a half-rendered bar under the error output.
+                    $bar?->clear();
+                }
+
+                if ($bar !== null) {
+                    $this->newLine();
+                }
+
+                $failed = array_values(array_filter($rows, fn (array $row) => isset($row['error'])));
+                $offenders = $this->sortBySaved(array_values(array_filter(
+                    $rows,
+                    fn (array $row) => ! isset($row['error'])
+                        && is_numeric($row['saved_percent'] ?? null)
+                        && $row['saved_percent'] >= $threshold,
+                )));
+
+                if ($this->option('fix') && $failed === []) {
+                    $kept = $this->saveSkips($skips, $carried, $skipsFrom);
+
+                    $status = $this->fix($paths, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
+                    $scores->finish($paths);
+
+                    return $status;
+                }
 
                 $this->option('json')
-                    ? $this->emitJson([], [], 0, $threshold, $skipped, keptSkips: $kept)
-                    : $this->info($skipped > 0
-                        ? $this->allCoveredMessage($skipped)
-                        : "No images found in {$input}.");
+                    ? $this->emitJson($offenders, $failed, count($rows), $threshold, $skipped)
+                    : $this->render($offenders, $failed, count($rows), $threshold, $skipped);
 
-                return self::SUCCESS;
-            }
-
-            $bar = $this->option('json') ? null : $this->output->createProgressBar(count($files));
-            $bar?->start();
-
-            $rows = [];
-            $paths = [];
-
-            try {
-                foreach ($files as $path) {
-                    $rows[] = $row = $this->analyzeFile($client, $probe, $dir, $path, target: null, quality: null);
-                    $paths[(string) $row['file']] = $path;
-                    $bar?->advance();
-                }
-
-                $bar?->finish();
-            } finally {
-                // An aborting exception (auth, rate limit, forbidden) must
-                // not leave a half-rendered bar under the error output.
-                $bar?->clear();
-            }
-
-            if ($bar !== null) {
-                $this->newLine();
-            }
-
-            $failed = array_values(array_filter($rows, fn (array $row) => isset($row['error'])));
-            $offenders = $this->sortBySaved(array_values(array_filter(
-                $rows,
-                fn (array $row) => ! isset($row['error'])
-                    && is_numeric($row['saved_percent'] ?? null)
-                    && $row['saved_percent'] >= $threshold,
-            )));
-
-            if ($this->option('fix') && $failed === []) {
-                $kept = $this->saveSkips($skips, $carried, $skipsFrom);
-
-                $status = $this->fix($paths, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
-                $scores->finish($paths);
-
-                return $status;
-            }
-
-            $this->option('json')
-                ? $this->emitJson($offenders, $failed, count($rows), $threshold, $skipped)
-                : $this->render($offenders, $failed, count($rows), $threshold, $skipped);
-
-            return $offenders === [] && $failed === [] ? self::SUCCESS : self::FAILURE;
-        });
+                return $offenders === [] && $failed === [] ? self::SUCCESS : self::FAILURE;
+            });
+        } finally {
+            $scores->close();
+        }
     }
 
     /**
