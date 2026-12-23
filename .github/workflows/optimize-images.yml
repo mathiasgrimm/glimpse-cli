@@ -398,7 +398,9 @@ jobs:
                 throw new Error('another format');
               }
               for (const { before, after, ssimulacra2, psnr } of images) {
-                scores.set(`${before} ${after}`, [number(ssimulacra2, -10000, 100), number(psnr, 0, 1000)]);
+                if ([before, after].every((hash) => /^[0-9a-f]{64}$/.test(hash))) {
+                  scores.set(`${before} ${after}`, [number(ssimulacra2, -10000, 100), number(psnr, 0, 1000)]);
+                }
               }
             } catch {
               console.log('::warning::The quality scores could not be read, so the PR does not show them all.');

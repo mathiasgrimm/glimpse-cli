@@ -1490,18 +1490,28 @@ test('a failed link leaves the PR as it is, and the job can be repeated', functi
         ->and($run->pulls[0]['body'])->toContain('](https://glimpseimg.com/compare#owner/repo/pull/7)');
 })->with(['GET repos/owner/repo/pulls/7', 'PATCH repos/owner/repo/pulls/7']);
 
-test('an image that Git changes on its way into a commit has no scores', function () {
+test('an image that Git changes on its way into a commit has no scores', function (?string $forged) {
     $run = optimizeRun();
     $run->scores = ['images/photo.png' => [91.2, 43.7]];
     $run->process();
     // The line ending in the first bytes of every PNG is not one.
-    $run->commit(['.gitattributes' => "*.png text eol=lf\n"]);
+    $run->commit(function (string $root) {
+        // Only the attributes, or Git may already convert the original here.
+        (new Process(['git', 'update-index', '--assume-unchanged', 'images/photo.png'], $root))->mustRun();
+        file_put_contents($root.'/.gitattributes', "*.png text eol=lf\n");
+    });
+    if ($forged !== null) {
+        // What the script notes for such an image instead of its hash.
+        $report = json_decode(file_get_contents($run->received('scores.json')), true);
+        $report['images'][0]['before'] = $forged;
+        file_put_contents($run->received('scores.json'), json_encode($report));
+    }
     $run->publish();
 
     expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs))
         ->and($run->pulls[0]['body'])->toContain('| <code>images/photo.png</code> | - | - |')
         ->and($run->pulls[0]['body'])->not->toContain('glimpse-scores');
-});
+})->with(['an honest report' => null, 'a forged report' => 'unscored']);
 
 test('a run that closes the PR or opens none has nothing to link', function () {
     $run = optimizeRun()->run();
