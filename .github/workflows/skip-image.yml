@@ -3,107 +3,268 @@ name: Skip an image
 on:
   workflow_call:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
-  skip-image:
+  # Checks the comment before it takes a place in the queue, with a token that
+  # can only read.
+  check:
     if: github.event_name == 'pull_request_review_comment' && github.event.comment.body == 'glimpse skip'
-    concurrency:
-      group: glimpse-optimize-${{ github.event.pull_request.base.ref }}
-      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      writer: ${{ steps.commenter.outputs.writer }}
+      result: ${{ steps.original.outputs.result }}
+      blob: ${{ steps.original.outputs.blob }}
+      xxh128: ${{ steps.original.outputs.xxh128 }}
     steps:
-      # Only a current comment by a writer on a same-repository Glimpse PR may change files.
-      - name: Validate the comment and restore source
-        id: request
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: context.issue.number });
-            const comment = context.payload.comment;
-            const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: comment.user.login });
-            if (!['admin', 'maintain', 'write'].includes(access.permission)) {
-              throw new Error('Only users with repository write access can skip images.');
-            }
-            if (pr.state !== 'open' || pr.head.repo?.full_name !== `${owner}/${repo}`) {
-              throw new Error('This command only works on open PRs in this repository.');
-            }
-            if (comment.commit_id !== pr.head.sha) {
-              throw new Error('The PR changed since this comment. Review the latest image and comment again.');
-            }
-            const source = pr.body?.match(/<!-- glimpse-source: ([0-9a-f]{40}) -->/);
-            if (!source) throw new Error('This PR has no recorded original commit.');
-            const path = comment.path;
-            if (!path || path.startsWith('/') || path.split('/').some(part => !part || part === '.' || part === '..' || part === '.git') ||
-                path.includes('\\') || !/\.(avif|webp|png|jpe?g|gif)$/i.test(path)) {
-              throw new Error('The comment must refer to an image inside the repository.');
-            }
-            core.setOutput('head', pr.head.sha);
-            core.exportVariable('GLIMPSE_SKIP_HEAD', pr.head.sha);
-            core.exportVariable('GLIMPSE_SKIP_BRANCH', pr.head.ref);
-            core.exportVariable('GLIMPSE_SKIP_SOURCE', source[1]);
-            core.exportVariable('GLIMPSE_SKIP_PATH', path);
-
-      # The CLI comes from the commit of this workflow file, so pinning the
-      # workflow pins the CLI too.
-      - name: Fetch the CLI of this workflow
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          persist-credentials: false
-          path: .glimpse-workflow
-          sparse-checkout: builds/glimpse
-          sparse-checkout-cone-mode: false
-
-      # Leave nothing in the workspace: it becomes the checkout that is
-      # scanned and committed.
-      - name: Move the CLI out of the workspace
+      # For anybody else the run ends here, without an error and without a reply.
+      - name: Check that the commenter can write
+        id: commenter
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENTER: ${{ github.event.comment.user.login }}
         run: |
-          if [[ ! -f .glimpse-workflow/builds/glimpse ]]; then
-            echo '::error::The commit of this workflow has no builds/glimpse.'
-            exit 1
-          fi
-          mv .glimpse-workflow/builds/glimpse "$RUNNER_TEMP/glimpse"
-          rm -rf .glimpse-workflow
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.request.outputs.head }}
-          fetch-depth: 0
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" | jq -r .permission) || permission=none
+          case "$permission" in
+            admin | maintain | write) echo 'writer=yes' >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo 'Only users with write access can skip images.'
+              echo 'writer=no' >> "$GITHUB_OUTPUT"
+              ;;
+          esac
 
       - name: Set up PHP
+        if: steps.commenter.outputs.writer == 'yes'
         uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
         with:
           php-version: '8.5'
           tools: none
           coverage: none
 
-      # Run the CLI fetched above, never an executable from the checked-out PR.
-      - name: Restore the image and commit its skip entry
+      - name: Check the request and hash the original image
+        id: original
+        if: steps.commenter.outputs.writer == 'yes'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          IMAGE: ${{ github.event.comment.path }}
         run: |
-          git merge-base --is-ancestor "$GLIMPSE_SKIP_SOURCE" HEAD
-          php "$RUNNER_TEMP/glimpse" skip --from="$GLIMPSE_SKIP_SOURCE" -- "$GLIMPSE_SKIP_PATH"
-          git --literal-pathspecs add -- "$GLIMPSE_SKIP_PATH" .glimpse-baseline.json
-          if ! git diff --cached --quiet; then
-            git -c core.hooksPath=/dev/null -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Skip image optimization'
-            # The lease refuses the push if anyone changed the PR after validation.
-            git push --force-with-lease="refs/heads/$GLIMPSE_SKIP_BRANCH:$GLIMPSE_SKIP_HEAD" origin "HEAD:refs/heads/$GLIMPSE_SKIP_BRANCH"
+          # The first argument is a result that the reply job knows.
+          refuse() {
+            echo "result=$1" >> "$GITHUB_OUTPUT"
+            echo "::error::$2"
+            exit 1
+          }
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
+          if ! jq -e '.state == "open" and .head.repo.full_name == env.GITHUB_REPOSITORY' <<< "$pull" > /dev/null; then
+            refuse pull 'The PR is not open, or its branch is not in this repository.'
+          fi
+          shopt -s nocasematch
+          if [[ "/$IMAGE/" =~ /(\.|\.\.|\.git)?/ || ! "$IMAGE" =~ \.(avif|webp|png|jpe?g|gif)$ ]]; then
+            refuse path 'The comment is not on an image inside the repository.'
+          fi
+          shopt -u nocasematch
+          source=$(jq -r '.body // "" | capture("<!-- glimpse-source: (?<sha>[0-9a-f]{40}) -->").sha' <<< "$pull")
+          if [[ -z "$source" ]]; then
+            refuse marker 'The PR has no recorded original commit.'
           fi
 
-      - name: Confirm the image was skipped
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        with:
-          script: |
-            await github.rest.pulls.createReplyForReviewComment({
-              ...context.repo,
-              pull_number: context.issue.number,
-              comment_id: context.payload.comment.id,
-              body: 'Restored the original image and recorded `via: "skip"` in the baseline. Future checks skip it until its contents change.',
-            });
+          # Git asks gh for the token of this step, so nothing stores it.
+          git init --quiet
+          git config credential.helper '!gh auth git-credential'
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --quiet --depth=1 --filter=blob:none origin "$source"
+          original=$(git --literal-pathspecs ls-tree --format='%(objectmode) %(objectname)' "$source" -- "$IMAGE")
+          if [[ "$original" != 100644\ * && "$original" != 100755\ * ]]; then
+            refuse original 'The original commit has no regular file with this path.'
+          fi
+          blob=${original#* }
+          git cat-file blob "$blob" > "$RUNNER_TEMP/original"
+          type=$(file --brief --mime-type - < "$RUNNER_TEMP/original")
+          case "$type" in
+            image/avif | image/webp | image/png | image/jpeg | image/gif) ;;
+            *) refuse original 'The original file is not a supported image.' ;;
+          esac
+          xxh128=$(php -r 'echo hash_file("xxh128", $argv[1]);' "$RUNNER_TEMP/original")
+          echo "blob=$blob" >> "$GITHUB_OUTPUT"
+          echo "xxh128=$xxh128" >> "$GITHUB_OUTPUT"
+
+  # Can write, so it runs no action, no CLI and nothing from the repository. It
+  # may have waited for a long time, so it reads the current state itself.
+  skip:
+    needs: check
+    if: needs.check.outputs.writer == 'yes'
+    # One at a time per destination branch, together with the optimization runs:
+    # the group must have the same value as the one in optimize-images.yml.
+    concurrency:
+      group: glimpse-optimize-${{ github.event.pull_request.base.ref }}
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      result: ${{ steps.commit.outputs.result }}
+    steps:
+      # Works on Git objects only. Without a work tree, no symlink, filter or
+      # hook of the repository can change what is written, or where.
+      - name: Restore the image and commit its skip entry
+        id: commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          IMAGE: ${{ github.event.comment.path }}
+          REVIEWED: ${{ github.event.comment.original_commit_id }}
+          BLOB: ${{ needs.check.outputs.blob }}
+          XXH128: ${{ needs.check.outputs.xxh128 }}
+          # The same text as in the CLI, which writes it on every update.
+          README: |-
+            Images already handled by glimpse: check and analyze skip a file while its size and xxh128 content hash still match its entry.
+            via records the operation that wrote the entry: skip means restored from Git and accepted unchanged, analyze means accepted as-is by --update-baseline, optimize means the optimizer chain ran (the optimize command or any transform's --optimize flag), and other values name the command that produced the file.
+            This file is @generated by glimpse and rewritten on every update; do not edit by hand. See https://glimpseimg.com/docs/cli/project-setup#glimpse-baselinejson
+        run: |
+          # The first argument is a result that the reply job knows.
+          refuse() {
+            echo "result=$1" >> "$GITHUB_OUTPUT"
+            echo "::error::$2"
+            exit 1
+          }
+          # Prints "<mode> <object>" for a path in a commit, or nothing.
+          entry() {
+            git --literal-pathspecs ls-tree --format='%(objectmode) %(objectname)' "$1" -- "$2"
+          }
+          is_file() {
+            [[ "$1" == 100644\ * || "$1" == 100755\ * ]]
+          }
+          if [[ ! "$BLOB" =~ ^[0-9a-f]{40}$ || ! "$XXH128" =~ ^[0-9a-f]{32}$ ]]; then
+            echo '::error::The check job handed over no valid blob and hash.'
+            exit 1
+          fi
+
+          # Git asks gh for the token of this step, so nothing stores it.
+          git init --quiet
+          git config credential.helper '!gh auth git-credential'
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          old="$RUNNER_TEMP/old-baseline.json"
+          new="$RUNNER_TEMP/new-baseline.json"
+
+          # The second attempt is for a push by somebody else during the first.
+          for attempt in 1 2; do
+            pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
+            if ! jq -e '.state == "open" and .head.repo.full_name == env.GITHUB_REPOSITORY' <<< "$pull" > /dev/null; then
+              refuse pull 'The PR is not open, or its branch is not in this repository.'
+            fi
+            source=$(jq -r '.body // "" | capture("<!-- glimpse-source: (?<sha>[0-9a-f]{40}) -->").sha' <<< "$pull")
+            if [[ -z "$source" ]]; then
+              refuse marker 'The PR has no recorded original commit.'
+            fi
+            branch=$(jq -r .head.ref <<< "$pull")
+            base=$(jq -r .base.ref <<< "$pull")
+            git fetch --quiet --filter=blob:none origin "+refs/heads/$branch:refs/glimpse/head" "+refs/heads/$base:refs/glimpse/base"
+            head=$(git rev-parse refs/glimpse/head)
+            if ! git merge-base --is-ancestor "$source" "$head" || ! git merge-base --is-ancestor "$source" refs/glimpse/base; then
+              refuse history 'The original commit is not in the history of both branches.'
+            fi
+
+            original=$(entry "$source" "$IMAGE")
+            if ! is_file "$original" || [[ "${original#* }" != "$BLOB" ]]; then
+              refuse changed 'The original image is not the one that was checked.'
+            fi
+            current=$(entry "$head" "$IMAGE")
+            if ! is_file "$current"; then
+              refuse file 'The PR branch has no regular file with this path.'
+            fi
+
+            baseline=$(entry "$head" .glimpse-baseline.json)
+            : > "$old"
+            if [[ -n "$baseline" ]]; then
+              if ! is_file "$baseline"; then
+                refuse baseline 'The baseline is not a regular file.'
+              fi
+              git cat-file blob "${baseline#* }" > "$old"
+            fi
+            size=$(git cat-file -s "$BLOB")
+            # Accepts and writes the same as the CLI. An empty file has no entries.
+            if ! iconv -f UTF-8 -t UTF-8 "$old" > /dev/null || ! jq -s -a --indent 4 --argjson size "$size" '
+              def valid: type == "object" and (.size | type == "number" and (tojson | test("^(0|[1-9][0-9]*)$"))) and (.xxh128 | type == "string") and (.via | type == "string");
+              (if length == 0 then {} elif length == 1 then .[0].files else null end | if . == [] then {} else . end) as $files
+              | if ($files | type) != "object" or any($files | to_entries[]; (.key | test("^(0|-?[1-9][0-9]*)$")) or (.value | valid | not)) then error("not in the format of Glimpse") else . end
+              | $files + {(env.IMAGE): {size: $size, xxh128: env.XXH128, via: "skip"}}
+              | {_readme: (env.README | split("\n")), files: (map_values({size, xxh128, via}) | to_entries | sort_by(.key) | from_entries)}
+            ' "$old" > "$new"; then
+              refuse baseline 'The baseline is not in the format of Glimpse.'
+            fi
+
+            if [[ "${current#* }" == "$BLOB" ]] && jq -ne --slurpfile old "$old" --slurpfile new "$new" '($old[0].files | objects)[env.IMAGE] == $new[0].files[env.IMAGE]' > /dev/null; then
+              echo 'The image is already skipped.'
+              echo 'result=done' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # Other commits do not matter, only whether the reviewer saw this
+            # image. A commit that is gone counts as another image.
+            if ! git fetch --quiet origin "$REVIEWED" || ! reviewed=$(entry "$REVIEWED" "$IMAGE") || [[ "${reviewed#* }" != "${current#* }" ]]; then
+              refuse changed 'The image changed since the comment.'
+            fi
+
+            git read-tree "$head"
+            git update-index --cacheinfo "${current%% *},$BLOB,$IMAGE"
+            blob=$(git hash-object -w --no-filters "$new")
+            baseline=${baseline:-100644 }
+            git update-index --add --cacheinfo "${baseline%% *},$blob,.glimpse-baseline.json"
+            # Most images are not here, and need not be: GitHub has them.
+            tree=$(git write-tree --missing-ok)
+            commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree -p "$head" -m 'Skip image optimization' "$tree")
+            # The lease refuses the push if anyone changed the branch since it was read.
+            if git push --quiet --force-with-lease="refs/heads/$branch:$head" origin "$commit:refs/heads/$branch"; then
+              echo 'result=done' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          refuse push 'Could not push to the PR branch.'
+
+  # Answers writers, also when a job above failed or ran out of time.
+  reply:
+    needs: [check, skip]
+    if: always() && needs.check.outputs.writer == 'yes'
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only fixed texts, nothing from the run. The result of the run is that of
+      # the jobs above, so a reply that fails is only a warning.
+      - name: Reply to the comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          # GitHub accepts replies only to the first comment of a thread.
+          THREAD: ${{ github.event.comment.in_reply_to_id || github.event.comment.id }}
+          RESULT: ${{ needs.skip.outputs.result || needs.check.outputs.result }}
+        run: |
+          case "$RESULT" in
+            done) body='Restored the original image and recorded `via: "skip"` in the baseline. Future checks skip it until its contents change.' ;;
+            pull) body='Not skipped: this only works on an open pull request with a branch in this repository.' ;;
+            path) body='Not skipped: this comment is not on an AVIF, WebP, PNG, JPEG or GIF file. Comment on the image itself.' ;;
+            marker) body='Not skipped: the description of this pull request does not name the commit with the original images. Restore its `glimpse-source` line, or use `glimpse skip` on your machine.' ;;
+            original) body='Not skipped: the original commit has no supported image at this path. Use `glimpse skip` on your machine with a commit that has it.' ;;
+            history) body='Not skipped: the original commit of this pull request is not in the history of both branches. Update the pull request, then comment again.' ;;
+            changed) body='Not skipped: the image changed after this comment, or its original did. Look at the current version and start a new comment on it.' ;;
+            file) body='Not skipped: the pull request branch has no regular file at this path, or a directory of the path is a symlink. Fix that on the branch, then comment again.' ;;
+            baseline) body='Not skipped: `.glimpse-baseline.json` on the pull request branch is a symlink or not in the format of Glimpse. Fix the file, then comment again.' ;;
+            push) body='Not skipped: the pull request branch did not accept the commit, because it kept changing or because a rule protects it. Check the rules of the branch, then comment again.' ;;
+            *) body='This did not finish. Comment again, and look at the log of the workflow run if it keeps failing.' ;;
+          esac
+          # The answer of GitHub contains text of users, so it stays out of the log.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/comments/$THREAD/replies" -f body="$body" > /dev/null ||
+            echo '::warning::Could not reply to the comment.'

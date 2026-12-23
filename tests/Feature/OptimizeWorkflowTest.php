@@ -2,6 +2,8 @@
 
 use MathiasGrimm\GlimpseCli\Commands\InitCommand;
 use MathiasGrimm\GlimpseCli\Support\BaselineFile;
+use MathiasGrimm\GlimpsePhp\ApiException;
+use Symfony\Component\Process\ExecutableFinder;
 use Symfony\Component\Process\Process;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Fixtures\Images;
@@ -30,9 +32,9 @@ function workflow(string $file): array
 }
 
 /**
- * A job of a workflow, the first one by default. Only the optimization
- * workflow has a second job. Any other job would escape the assertions
- * below, so it fails here.
+ * A job of a workflow, the first one by default. Only the reusable workflows
+ * have more than one. Any other job would escape the assertions below, so it
+ * fails here.
  *
  * @param  array<string, mixed>  $workflow
  * @return array<string, mixed>
@@ -40,7 +42,7 @@ function workflow(string $file): array
 function workflowJob(array $workflow, ?string $name = null): array
 {
     $names = array_keys($workflow['jobs']);
-    expect($names)->toBe($names[0] === 'process' ? ['process', 'publish'] : [$names[0]]);
+    expect($names)->toBeIn([['process', 'publish'], ['check', 'skip', 'reply'], [$names[0]]]);
 
     return $workflow['jobs'][$name ?? $names[0]];
 }
@@ -81,8 +83,8 @@ function workflowStep(array $workflow, string $id, ?string $job = null): array
 }
 
 /**
- * The inputs of the two checkouts of a reusable workflow: first the CLI,
- * then the repository of the caller.
+ * The inputs of the two checkouts of the first job of a workflow: first the
+ * CLI, then the repository of the caller.
  *
  * @return array{cli: array<string, mixed>, caller: array<string, mixed>}
  */
@@ -149,6 +151,7 @@ function githubEvent(string $event = 'push', string $branch = 'main', array $cha
         'github.event.deleted' => $push ? false : null,
         'github.event.pull_request.merged' => $push ? null : true,
         'github.event.pull_request.base.ref' => $push ? null : $branch,
+        'github.event.comment.body' => null,
     ], $changes);
 }
 
@@ -174,7 +177,7 @@ function runnerWithCli(string $script): array
 }
 
 /**
- * Runs the optimization workflow as GitHub does: the real scripts, expressions
+ * Runs the reusable workflows as GitHub does: the real scripts, expressions
  * and conditions, with a bare repository as GitHub, a fake gh in front of it, a
  * fake CLI, and a few lines in place of each action.
  */
@@ -197,8 +200,17 @@ final class OptimizeRun
     /** @var array<string, string> success, failure or skipped, by job. */
     public array $results = [];
 
-    /** @var array<string, string> The outputs of the process job. */
+    /** @var array<string, string> The outputs of the first job. */
     public array $outputs = [];
+
+    /** @var array<string, string> The permission in the repository, by user. */
+    public array $permissions = ['writer' => 'write'];
+
+    /** @var list<string> What happens on GitHub right before each push: arguments of git, run in its repository. */
+    public array $beforePush = [];
+
+    /** @var list<array{string, string}> The replies on GitHub: the comment they answer, and their text. */
+    public array $replies = [];
 
     /** @var array<string, string> The log of each script that ran. */
     public array $logs = [];
@@ -210,6 +222,8 @@ final class OptimizeRun
     public array $event;
 
     private int $run = 0;
+
+    private int $runs = 0;
 
     private const GH = <<<'PHP'
     <?php
@@ -258,11 +272,34 @@ final class OptimizeRun
         )]);
     } elseif (preg_match('~^repos/owner/repo/git/blobs/(\w+)$~', $call, $match) && $header === 'Accept: application/vnd.github.raw+json') {
         echo $git('cat-file', 'blob', $match[1]);
+    } elseif (preg_match('~^repos/owner/repo/collaborators/(.+)/permission$~', $call, $match) && isset($run['permissions'][$match[1]])) {
+        echo json_encode(['permission' => $run['permissions'][$match[1]]]);
+    } elseif ($call === 'repos/owner/repo/pulls/7' && $run['pulls'] !== []) {
+        echo json_encode($run['pulls'][0]);
+    } elseif (preg_match('~^repos/owner/repo/pulls/7/comments/(\d+)/replies$~', $call, $match) && $method === 'POST') {
+        file_put_contents($run['replies'], json_encode([$match[1], $fields['body']])."\n", FILE_APPEND);
+        echo "The answer of GitHub\n";
     } else {
+        // Like the real gh, which prints the answer also when it is an error.
+        echo '{"message":"Not Found","permission":"admin","status":"404"}';
         fwrite(STDERR, "gh: Not Found (HTTP 404)\n");
         exit(1);
     }
     PHP;
+
+    /** The real git, with something else happening on GitHub before a push. */
+    private const GIT = <<<'BASH'
+    #!/bin/bash
+    for argument; do
+        if [[ "$argument" == push && -s "$BEFORE_PUSH" ]]; then
+            next=$(head -n 1 "$BEFORE_PUSH")
+            tail -n +2 "$BEFORE_PUSH" > "$BEFORE_PUSH.rest"
+            mv "$BEFORE_PUSH.rest" "$BEFORE_PUSH"
+            "$REAL_GIT" --git-dir="$REMOTE" $next
+        fi
+    done
+    exec "$REAL_GIT" "$@"
+    BASH;
 
     /** Like the real check --fix, with the images to optimize given by the test. */
     private const CLI = <<<'PHP'
@@ -307,7 +344,13 @@ final class OptimizeRun
             chmod($root.'/bin/'.$name, 0755);
         }
         file_put_contents($root.'/gh.php', self::GH);
+        file_put_contents($root.'/bin/git', self::GIT);
+        chmod($root.'/bin/git', 0755);
         $this->git(['init', '--quiet', '--bare', '--initial-branch=main', $root.'/remote.git'], $root);
+        // As on GitHub, for a clone without the images.
+        $this->git(['config', 'uploadpack.allowFilter', 'true'], $root.'/remote.git');
+        mkdir($root.'/owner');
+        symlink($root.'/remote.git', $root.'/owner/repo');
         $this->git(['clone', '--quiet', $root.'/remote.git', $root.'/author'], $root);
     }
 
@@ -349,6 +392,82 @@ final class OptimizeRun
     public function branches(): array
     {
         return explode("\n", $this->git(['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads'], $this->root.'/remote.git'));
+    }
+
+    /**
+     * Commit like commit(), but leave the branch where it is: a commit that
+     * somebody is about to push.
+     *
+     * @param  array<string, string|null>|Closure(string): void  $change
+     */
+    public function prepare(array|Closure $change, string $branch): string
+    {
+        $head = $this->head($branch);
+        $commit = $this->commit($change, $branch);
+        $this->move($branch, $head);
+
+        return $commit;
+    }
+
+    public function move(string $branch, string $commit): void
+    {
+        $this->git(['update-ref', 'refs/heads/'.$branch, $commit], $this->root.'/remote.git');
+    }
+
+    /**
+     * The files that a commit on GitHub changed.
+     *
+     * @return list<string>
+     */
+    public function changes(string $commit): array
+    {
+        return array_values(array_filter(explode("\0", $this->git(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', $commit], $this->root.'/remote.git'))));
+    }
+
+    /**
+     * A file in a commit on GitHub.
+     *
+     * @return array{mode: string, contents: string}|null
+     */
+    public function file(string $commit, string $path): ?array
+    {
+        $entry = $this->git(['--literal-pathspecs', 'ls-tree', '--format=%(objectmode) %(objectname)', $commit, '--', $path], $this->root.'/remote.git');
+        if ($entry === '') {
+            return null;
+        }
+        [$mode, $blob] = explode(' ', $entry);
+
+        return ['mode' => $mode, 'contents' => (new Process(['git', 'cat-file', 'blob', $blob], $this->root.'/remote.git'))->mustRun()->getOutput()];
+    }
+
+    /** One line about a commit on GitHub, in the given format of git log. */
+    public function describe(string $commit, string $format): string
+    {
+        return $this->git(['log', '-1', '--format='.$format, $commit], $this->root.'/remote.git');
+    }
+
+    /**
+     * What the real CLI writes for a skip in a checkout of a commit.
+     *
+     * @return array{image: array{mode: string, contents: string}, baseline: string}
+     */
+    public function skipWithCli(string $commit, string $path, string $source): array
+    {
+        $clone = $this->root.'/cli '.++$this->runs;
+        $this->git(['clone', '--quiet', $this->root.'/remote.git', $clone], $this->root);
+        $this->git(['checkout', '--quiet', $commit], $clone);
+        (new Process([PHP_BINARY, base_path('glimpse'), 'skip', '--from='.$source, '--', $path], $clone))->mustRun();
+
+        return [
+            'image' => ['mode' => is_executable($clone.'/'.$path) ? '100755' : '100644', 'contents' => file_get_contents($clone.'/'.$path)],
+            'baseline' => file_get_contents($clone.'/'.BaselineFile::FILENAME),
+        ];
+    }
+
+    /** @return list<string> The branches on GitHub that have a commit in their history. */
+    public function branchesWith(string $commit): array
+    {
+        return array_values(array_filter(explode("\n", $this->git(['for-each-ref', '--format=%(refname:lstrip=2)', '--contains='.$commit, 'refs/heads'], $this->root.'/remote.git'))));
     }
 
     /** The commit of a branch on GitHub, or an empty string without it. */
@@ -416,14 +535,65 @@ final class OptimizeRun
         return $this->process()->publish();
     }
 
-    public function process(): self
+    private function start(): void
     {
-        $this->run++;
+        $this->run = ++$this->runs;
         $this->results = $this->outputs = $this->logs = [];
         $this->published = null;
         mkdir($this->directory(''), 0755, true);
+    }
 
-        return $this->job('process', []);
+    public function process(): self
+    {
+        $this->start();
+        $this->outputs = $this->job('optimize-images.yml', 'process', []);
+
+        return $this;
+    }
+
+    /**
+     * The skip workflow for a comment on a file of the PR. The callback is what
+     * happens while the skip job waits in the queue, and $handover replaces
+     * outputs of the check job.
+     *
+     * @param  array<string, string|null>  $comment
+     * @param  array<string, string>  $handover
+     */
+    public function skip(string $path, array $comment = [], ?Closure $meanwhile = null, array $handover = [], bool $timeout = false): self
+    {
+        $this->start();
+        $event = $this->event;
+        $this->event = githubEvent('pull_request_review_comment', $event['github.event.pull_request.base.ref'] ?? 'main', $comment + [
+            'github.event.pull_request.number' => '7',
+            'github.event.comment.body' => 'glimpse skip',
+            'github.event.comment.id' => '501',
+            'github.event.comment.in_reply_to_id' => null,
+            'github.event.comment.path' => $path,
+            'github.event.comment.user.login' => 'writer',
+            'github.event.comment.original_commit_id' => $this->head('automation/glimpse-main'),
+        ]);
+        $this->outputs = $handover + $this->job('skip-image.yml', 'check', []);
+        $needs = fn (string $job, array $outputs): array => array_combine(
+            array_map(fn (string $name): string => "needs.{$job}.outputs.{$name}", $names = array_keys(workflowJob(workflow('skip-image.yml'), $job)['outputs'])),
+            array_map(fn (string $name): string => $outputs[$name] ?? '', $names),
+        );
+
+        if ($meanwhile !== null) {
+            $state = [$this->run, $this->event, $this->results, $this->outputs, $this->logs];
+            $this->event = $event;
+            $meanwhile($this);
+            [$this->run, $this->event, $this->results, $this->outputs, $this->logs] = $state;
+        }
+        $outputs = [];
+        if ($timeout) {
+            $this->results['skip'] = 'cancelled';
+        } else {
+            $outputs = $this->job('skip-image.yml', 'skip', $needs('check', $this->outputs));
+        }
+        $this->job('skip-image.yml', 'reply', $needs('check', $this->outputs) + $needs('skip', $outputs));
+        $this->event = $event;
+
+        return $this;
     }
 
     public function publish(): self
@@ -435,13 +605,21 @@ final class OptimizeRun
             }
         }
 
-        return $this->job('publish', $needs);
+        $this->job('optimize-images.yml', 'publish', $needs);
+
+        return $this;
     }
 
-    /** @param array<string, string> $context */
-    private function job(string $name, array $context): self
+    /**
+     * Run a job and return its outputs.
+     *
+     * @param  array<string, string>  $context
+     * @return array<string, string>
+     */
+    private function job(string $file, string $name, array $context): array
     {
-        $job = workflowJob(workflow('optimize-images.yml'), $name);
+        $workflow = workflow($file);
+        $job = workflowJob($workflow, $name);
         $temp = $this->directory($name.'/temp');
         $workspace = $this->directory($name.'/workspace');
         mkdir($temp, 0755, true);
@@ -456,15 +634,15 @@ final class OptimizeRun
             'job.workflow_sha' => str_repeat('c', 40),
             'runner.temp' => $temp,
         ];
-        $env = array_map(fn (string $value): string => resolveExpressions($value, $context), workflow('optimize-images.yml')['env'] ?? []);
+        $env = array_map(fn (string $value): string => resolveExpressions($value, $context), $workflow['env'] ?? []);
         foreach ($env as $variable => $value) {
             $context["env.{$variable}"] = $value;
         }
 
-        if (! $this->holds($job['if'] ?? 'success()', $context, ! in_array('failure', $this->results, true))) {
+        if (! $this->holds($job['if'] ?? 'success()', $context, array_diff($this->results, ['success']) === [])) {
             $this->results[$name] = 'skipped';
 
-            return $this;
+            return [];
         }
         $success = true;
         foreach ($job['steps'] as $step) {
@@ -495,32 +673,45 @@ final class OptimizeRun
                 'ghFails' => $this->ghFails,
                 'branchMovesTo' => $name === 'process' ? $this->branchMovesTo : '',
                 'cliStatus' => $this->cliStatus,
+                'permissions' => $this->permissions,
+                'replies' => $temp.'/replies',
             ], JSON_THROW_ON_ERROR));
+            file_put_contents($this->root.'/before-push', implode('', array_map(fn (string $line): string => $line."\n", $this->beforePush)));
             $process = new Process(['bash', '--noprofile', '--norc', '-eo', 'pipefail', $temp.'/script.sh'], $workspace, $resolve($step['env'] ?? []) + $env + [
                 'PATH' => $this->root.'/bin:'.getenv('PATH'),
                 'RUNNER_TEMP' => $temp,
                 'GITHUB_OUTPUT' => $temp.'/output',
                 'GITHUB_REPOSITORY' => 'owner/repo',
                 'GITHUB_REPOSITORY_OWNER' => 'owner',
+                'GITHUB_SERVER_URL' => 'file://'.$this->root,
                 'FAKE_RUN' => $temp.'/fake.json',
+                'BEFORE_PUSH' => $this->root.'/before-push',
+                'REMOTE' => $this->root.'/remote.git',
+                'REAL_GIT' => (new ExecutableFinder)->find('git'),
                 'GH_TOKEN' => false,
                 'GLIMPSE_TOKEN' => false,
                 'GIT_CONFIG_GLOBAL' => '/dev/null',
             ]);
             $success = $process->run() === 0 && $success;
             $this->logs[$id] = $process->getOutput().$process->getErrorOutput();
+            $this->beforePush = file($this->root.'/before-push', FILE_IGNORE_NEW_LINES);
+            if (is_file($temp.'/replies')) {
+                array_push($this->replies, ...array_map(fn (string $line): array => json_decode($line, true), file($temp.'/replies')));
+                unlink($temp.'/replies');
+            }
             foreach (file($temp.'/output', FILE_IGNORE_NEW_LINES) as $line) {
                 [$output, $value] = explode('=', $line, 2);
                 $context["steps.{$step['id']}.outputs.{$output}"] = $value;
             }
         }
         $this->results[$name] = $success ? 'success' : 'failure';
+        $outputs = [];
         foreach ($job['outputs'] ?? [] as $output => $value) {
             preg_match('/steps\S+/', $value, $match);
-            $this->outputs[$output] = $context[$match[0]] ?? '';
+            $outputs[$output] = $context[$match[0]] ?? '';
         }
 
-        return $this;
+        return $outputs;
     }
 
     /**
@@ -696,20 +887,33 @@ test('the optimization workflow queues whole runs per destination branch instead
     }
 });
 
-test('the skip workflow runs one at a time per destination branch', function () {
+test('only the write job of the skip workflow waits in the queue of the destination branch', function () {
     $workflow = workflow('skip-image.yml');
 
-    expect($workflow['permissions'])->toBeMapping(['contents' => 'write', 'pull-requests' => 'write'])
-        ->and(workflowJob($workflow))->not->toHaveKey('permissions')
-        ->and(workflowJob($workflow)['concurrency'])->toBeMapping([
+    expect($workflow)->not->toHaveKey('concurrency')
+        ->and(workflowJob($workflow, 'check'))->not->toHaveKey('concurrency')
+        ->and(workflowJob($workflow, 'reply'))->not->toHaveKey('concurrency')
+        ->and(workflowJob($workflow, 'skip')['concurrency'])->toBeMapping([
             'group' => 'glimpse-optimize-${{ github.event.pull_request.base.ref }}',
+            'queue' => 'max',
             'cancel-in-progress' => false,
         ]);
 });
 
+test('only a comment by a writer starts the later jobs of the skip workflow, and the reply always runs then', function () {
+    $workflow = workflow('skip-image.yml');
+
+    expect(workflowJob($workflow, 'check'))->not->toHaveKey('needs')
+        ->and(workflowJob($workflow, 'skip')['needs'])->toBe('check')
+        ->and(workflowJob($workflow, 'skip')['if'])->toBe("needs.check.outputs.writer == 'yes'")
+        ->and(workflowJob($workflow, 'reply')['needs'])->toBe(['check', 'skip'])
+        // always() because a job that runs out of time counts as cancelled.
+        ->and(workflowJob($workflow, 'reply')['if'])->toBe("always() && needs.check.outputs.writer == 'yes'");
+});
+
 test('both workflows use the same group for a destination branch with every event', function (string $branch) {
     $optimize = workflow('optimize-images.yml')['concurrency']['group'];
-    $skip = workflowJob(workflow('skip-image.yml'))['concurrency']['group'];
+    $skip = workflowJob(workflow('skip-image.yml'), 'skip')['concurrency']['group'];
 
     expect(resolveExpressions($optimize, githubEvent('push', $branch)))->toBe('glimpse-optimize-'.$branch)
         ->and(resolveExpressions($optimize, githubEvent('pull_request_target', $branch)))->toBe('glimpse-optimize-'.$branch)
@@ -724,9 +928,18 @@ test('only the publish job of the optimization workflow can write', function () 
         ->and(workflowJob($workflow, 'publish')['permissions'])->toBeMapping(['contents' => 'write', 'pull-requests' => 'write']);
 });
 
-test('the optimization workflow gives tokens only to the steps that need them', function () {
+test('each job of the skip workflow has only the permissions it needs', function () {
+    $workflow = workflow('skip-image.yml');
+
+    expect($workflow['permissions'])->toBe([])
+        ->and(workflowJob($workflow, 'check')['permissions'])->toBeMapping(['contents' => 'read', 'pull-requests' => 'read'])
+        ->and(workflowJob($workflow, 'skip')['permissions'])->toBeMapping(['contents' => 'write', 'pull-requests' => 'read'])
+        ->and(workflowJob($workflow, 'reply')['permissions'])->toBe(['pull-requests' => 'write']);
+});
+
+test('the reusable workflows give tokens only to the steps that need them', function (string $file, array $expected) {
     $tokens = [];
-    foreach (workflow('optimize-images.yml')['jobs'] as $name => $job) {
+    foreach (workflow($file)['jobs'] as $name => $job) {
         foreach ($job['steps'] as $step) {
             if (preg_match_all('/github\.token|secrets\.\w+/i', json_encode($step), $matches)) {
                 $tokens[$name][workflowStepId($step)] = $matches[0];
@@ -736,7 +949,9 @@ test('the optimization workflow gives tokens only to the steps that need them', 
         expect(json_encode($job))->not->toMatch('/token|secrets/i');
     }
 
-    expect($tokens)->toBe([
+    expect($tokens)->toBe($expected);
+})->with([
+    ['optimize-images.yml', [
         'process' => [
             'Read the open optimization PR' => ['github.token'],
             'Check and optimize reported images' => ['secrets.GLIMPSE_TOKEN'],
@@ -745,8 +960,16 @@ test('the optimization workflow gives tokens only to the steps that need them', 
             'Verify that the PR branch did not move' => ['github.token'],
             'peter-evans/create-pull-request' => ['secrets.GITHUB_TOKEN'],
         ],
-    ]);
-});
+    ]],
+    ['skip-image.yml', [
+        'check' => [
+            'Check that the commenter can write' => ['github.token'],
+            'Check the request and hash the original image' => ['github.token'],
+        ],
+        'skip' => ['Restore the image and commit its skip entry' => ['github.token']],
+        'reply' => ['Reply to the comment' => ['github.token']],
+    ]],
+]);
 
 test('the reusable workflows run their steps in a safe order and never past a failure', function (string $file, string $name, array $order, array $conditions = []) {
     $workflow = workflow($file);
@@ -798,15 +1021,17 @@ test('the reusable workflows run their steps in a safe order and never past a fa
         'Verify and apply the images' => "needs.process.outputs.changed == 'true'",
         'Verify and apply the baseline' => "needs.process.outputs.changed == 'true'",
     ]],
-    ['skip-image.yml', 'skip-image', [
-        'actions/github-script',
-        'actions/checkout',
-        'Move the CLI out of the workspace',
-        'actions/checkout',
+    ['skip-image.yml', 'check', [
+        'Check that the commenter can write',
         'shivammathur/setup-php',
-        'Restore the image and commit its skip entry',
-        'actions/github-script',
+        'Check the request and hash the original image',
+    ], [
+        'shivammathur/setup-php' => "steps.commenter.outputs.writer == 'yes'",
+        'Check the request and hash the original image' => "steps.commenter.outputs.writer == 'yes'",
     ]],
+    // No action in the jobs that can write.
+    ['skip-image.yml', 'skip', ['Restore the image and commit its skip entry']],
+    ['skip-image.yml', 'reply', ['Reply to the comment']],
 ]);
 
 test('the reusable workflows set up PHP 8.5 without any tools', function (string $file) {
@@ -825,8 +1050,8 @@ test('the reusable workflows download no CLI and only mention cpx in the PR body
     }
 })->with(['optimize-images.yml', 'skip-image.yml']);
 
-test('the reusable workflows fetch only the CLI, from their own commit and without keeping the token', function (string $file) {
-    expect(workflowCheckouts($file)['cli'])->toBeMapping([
+test('the optimization workflow fetches only the CLI, from its own commit and without keeping the token', function () {
+    expect(workflowCheckouts('optimize-images.yml')['cli'])->toBeMapping([
         'repository' => '${{ job.workflow_repository }}',
         'ref' => '${{ job.workflow_sha }}',
         'persist-credentials' => false,
@@ -834,11 +1059,11 @@ test('the reusable workflows fetch only the CLI, from their own commit and witho
         'sparse-checkout' => 'builds/glimpse',
         'sparse-checkout-cone-mode' => false,
     ])->and(base_path('builds/glimpse'))->toBeFile();
-})->with(['optimize-images.yml', 'skip-image.yml']);
+});
 
-test('the reusable workflows move the CLI out of the workspace and fail without it', function (string $file, bool $present) {
+test('the optimization workflow moves the CLI out of the workspace and fails without it', function (bool $present) {
     chdirWorkspace();
-    $checkout = workspace().'/'.workflowCheckouts($file)['cli']['path'];
+    $checkout = workspace().'/'.workflowCheckouts('optimize-images.yml')['cli']['path'];
     mkdir($checkout.'/.git', 0755, true);
     file_put_contents($checkout.'/.git/config', '');
     if ($present) {
@@ -848,7 +1073,7 @@ test('the reusable workflows move the CLI out of the workspace and fail without 
     $temp = $this->configHome.'/runner temp';
     mkdir($temp);
 
-    $step = workflowStep(workflow($file), 'Move the CLI out of the workspace');
+    $step = workflowStep(workflow('optimize-images.yml'), 'Move the CLI out of the workspace');
     $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), ['RUNNER_TEMP' => $temp]);
     $process->run();
 
@@ -861,7 +1086,7 @@ test('the reusable workflows move the CLI out of the workspace and fail without 
         expect($process->getOutput())->toContain('::error::The commit of this workflow has no builds/glimpse.')
             ->and(file_exists($temp.'/glimpse'))->toBeFalse();
     }
-})->with(['optimize-images.yml', 'skip-image.yml'])->with(['present' => true, 'missing' => false]);
+})->with(['present' => true, 'missing' => false]);
 
 test('the optimization workflow checks out the destination branch without keeping the token', function () {
     $checkout = [
@@ -872,15 +1097,6 @@ test('the optimization workflow checks out the destination branch without keepin
     expect(workflowCheckouts('optimize-images.yml')['caller'])->toBeMapping($checkout)
         ->and(workflowStep(workflow('optimize-images.yml'), 'actions/checkout', 'publish')['with'])
         ->toBeMapping($checkout + ['fetch-depth' => 100]);
-});
-
-test('the skip workflow checks out the validated commit with its history', function () {
-    // The restore step pushes, so this checkout keeps its credentials.
-    expect(workflowStep(workflow('skip-image.yml'), 'actions/github-script')['id'])->toBe('request')
-        ->and(workflowCheckouts('skip-image.yml')['caller'])->toBeMapping([
-            'ref' => '${{ steps.request.outputs.head }}',
-            'fetch-depth' => 0,
-        ]);
 });
 
 test('the optimization workflow inputs and token are optional', function () {
@@ -1521,152 +1737,553 @@ test('the check-only workflow gives the token to the check step alone', function
         ->and(substr_count(InitCommand::WORKFLOW_TEMPLATE, 'secrets.GLIMPSE_TOKEN'))->toBe(1);
 });
 
-test('the comment handler validates the writer PR source and image before checkout', function (string $scenario, ?string $error) {
-    $script = workflowStep(workflow('skip-image.yml'), 'actions/github-script')['with']['script'];
-    // The body the other workflow writes, so the two cannot drift apart.
-    $body = resolveExpressions(
-        workflowStep(workflow('optimize-images.yml'), 'peter-evans/create-pull-request', 'publish')['with']['body'],
-        ['steps.original.outputs.sha' => str_repeat('b', 40)],
-    );
-    $harness = <<<'JS'
-import assert from 'node:assert/strict';
-const [, scenario, body] = process.argv;
-const sha = 'a'.repeat(40);
-const pr = { state: 'open', user: { login: 'github-actions[bot]' }, head: { sha, ref: 'automation/glimpse-main', repo: { full_name: 'owner/repo' } }, base: { ref: 'main' }, body };
-const comment = { user: { login: 'writer' }, commit_id: sha, path: 'images/a space.png' };
-let permission = 'write';
-if (scenario === 'reader') permission = 'read';
-if (scenario === 'closed') pr.state = 'closed';
-if (scenario === 'fork') pr.head.repo.full_name = 'fork/repo';
-if (scenario.startsWith('manual')) { pr.user.login = 'writer'; pr.head.ref = 'add-glimpse'; }
-if (scenario === 'manual-reader') permission = 'read';
-if (scenario === 'manual-source') pr.body = '';
-if (scenario === 'manual-fork') pr.head.repo.full_name = 'fork/repo';
-if (scenario === 'manual-stale') comment.commit_id = 'c'.repeat(40);
-if (scenario === 'branch') pr.head.ref = 'feature';
-if (scenario === 'stale') comment.commit_id = 'c'.repeat(40);
-if (scenario === 'source') pr.body = '';
-if (scenario === 'traversal') comment.path = '../photo.png';
-if (scenario === 'absolute') comment.path = '/photo.png';
-if (scenario === 'code') comment.path = '.github/workflows/test.yml';
-if (scenario === 'newline') comment.path = 'images/a\n$(echo unsafe).png';
-const context = { repo: { owner: 'owner', repo: 'repo' }, issue: { number: 7 }, payload: { comment } };
-const respond = (expected, data) => async (actual) => {
-    assert.deepEqual(actual, expected);
-    return { data };
-};
-const github = { rest: {
-    pulls: { get: respond({ owner: 'owner', repo: 'repo', pull_number: 7 }, pr) },
-    repos: { getCollaboratorPermissionLevel: respond({ owner: 'owner', repo: 'repo', username: 'writer' }, { permission }) },
-} };
-const outputs = {};
-const variables = {};
-const core = { setOutput: (key, value) => outputs[key] = value, exportVariable: (key, value) => variables[key] = value };
-JS;
-    $process = new Process(['node', '--input-type=module', '-e', $harness."\nawait (async () => {\n".$script."\n})();\nprocess.stdout.write(JSON.stringify({ outputs, variables }));", $scenario, $body]);
-    $process->run();
+/**
+ * A repository with an open optimization PR: one commit on the PR branch with
+ * the optimized images and a baseline with all of them.
+ *
+ * @param  list<string>  $images
+ */
+function skipRun(array $images = ['images/a.png', 'images/b.png']): OptimizeRun
+{
+    $run = new OptimizeRun(test()->configHome);
+    $source = $run->commit(function (string $root) use ($images) {
+        foreach ($images as $image) {
+            is_dir(dirname($root.'/'.$image)) || mkdir(dirname($root.'/'.$image), 0755, true);
+            file_put_contents($root.'/'.$image, wasteful(Images::png()));
+        }
+        file_put_contents($root.'/README.md', 'Read me');
+    });
+    $run->commit([
+        ...array_fill_keys($images, Images::png()),
+        '.glimpse-baseline.json' => baselineOf(array_fill_keys($images, [Images::png(), 'optimize'])),
+    ], PR_BRANCH);
+    $run->openPull($source);
 
-    expect($process->isSuccessful())->toBe($error === null, $process->getErrorOutput());
-    if ($error === null) {
-        $result = json_decode($process->getOutput(), true);
-        expect($result['outputs'])->toBe(['head' => str_repeat('a', 40)])
-            ->and($result['variables'])->toBeMapping([
-                'GLIMPSE_SKIP_HEAD' => str_repeat('a', 40),
-                'GLIMPSE_SKIP_BRANCH' => match ($scenario) {
-                    'manual' => 'add-glimpse',
-                    'branch' => 'feature',
-                    default => 'automation/glimpse-main',
-                },
-                'GLIMPSE_SKIP_SOURCE' => str_repeat('b', 40),
-                'GLIMPSE_SKIP_PATH' => $scenario === 'newline' ? "images/a\n$(echo unsafe).png" : 'images/a space.png',
-            ]);
-    } else {
-        expect($process->getOutput())->toBe('')
-            ->and($process->getErrorOutput())->toContain('Error: '.$error);
+    return $run;
+}
+
+const PR_BRANCH = 'automation/glimpse-main';
+
+/** What the skip workflow answers after a success. */
+const SKIPPED = 'Restored the original image and recorded `via: "skip"` in the baseline. Future checks skip it until its contents change.';
+
+/** What it answers when a job stops without a known reason. */
+const UNFINISHED = 'This did not finish. Comment again, and look at the log of the workflow run if it keeps failing.';
+
+const CHANGED = 'Not skipped: the image changed after this comment, or its original did.';
+
+/**
+ * The entries of the baseline on the PR branch: what wrote each one, by path.
+ *
+ * @return array<string, string>
+ */
+function skipEntries(OptimizeRun $run): array
+{
+    return array_map(fn (array $entry): string => $entry['via'], json_decode($run->file(PR_BRANCH, '.glimpse-baseline.json')['contents'], true)['files']);
+}
+
+/** Every part of a refused skip: red, nothing written, and one reply that starts like this. */
+function expectRefusal(OptimizeRun $run, string $job, string $head, string $reply): void
+{
+    $results = $job === 'check' ? ['check' => 'failure', 'skip' => 'skipped'] : ['check' => 'success', 'skip' => 'failure'];
+    expect($run->results)->toBe($results + ['reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->head(PR_BRANCH))->toBe($head)
+        ->and($run->replies)->toHaveCount(1)
+        ->and($run->replies[0][0])->toBe('501')
+        ->and($run->replies[0][1])->toStartWith($reply);
+}
+
+test('the skip workflow restores the image and commits it with its entry', function () {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $run->skip('images/a.png');
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->describe($commit, '%P|%an|%ae|%cn|%ce|%s'))->toBe($head.'|github-actions[bot]|41898282+github-actions[bot]@users.noreply.github.com|github-actions[bot]|41898282+github-actions[bot]@users.noreply.github.com|Skip image optimization')
+        ->and($run->changes($commit))->toBe(['.glimpse-baseline.json', 'images/a.png'])
+        ->and($run->file($commit, 'images/a.png'))->toBe(['mode' => '100644', 'contents' => wasteful(Images::png())])
+        ->and(skipEntries($run))->toBe(['images/a.png' => 'skip', 'images/b.png' => 'optimize'])
+        ->and($run->branches())->toBe([PR_BRANCH, 'main'])
+        ->and($run->replies)->toBe([['501', SKIPPED]])
+        ->and($run->calls('gh'))->toBe([
+            ['gh', 'repos/owner/repo/collaborators/writer/permission', 'check-token'],
+            ['gh', 'repos/owner/repo/pulls/7', 'check-token'],
+            ['gh', 'repos/owner/repo/pulls/7', 'skip-token'],
+            ['gh', 'repos/owner/repo/pulls/7/comments/501/replies', 'reply-token'],
+        ])
+        ->and($run->calls('cli'))->toBe([])
+        // The answer of GitHub has text of users, which must not reach the log.
+        ->and($run->logs['Reply to the comment'])->toBe('');
+});
+
+test('the skip workflow keeps the token out of its files', function () {
+    $run = skipRun();
+    $run->skip('images/a.png');
+
+    foreach (['check', 'skip'] as $job) {
+        $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($run->directory($job), FilesystemIterator::SKIP_DOTS));
+        $config = file_get_contents($run->directory($job).'/workspace/.git/config');
+        expect($config)->toContain('helper = !gh auth git-credential');
+        foreach ($files as $file) {
+            expect(str_contains(file_get_contents($file->getPathname()), $job.'-token'))->toBeFalse($file->getPathname());
+        }
     }
+});
+
+test('the skip workflow fetches no image that it does not need', function () {
+    $run = skipRun();
+    $run->commit(['images/large.png' => 'A large image'], PR_BRANCH);
+    $run->skip('images/a.png');
+    $large = hash('sha1', "blob 13\0A large image");
+
+    expect($run->results['skip'])->toBe('success');
+    foreach (['check', 'skip'] as $job) {
+        $objects = (new Process(['git', 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)'], $run->directory($job.'/workspace')))->mustRun()->getOutput();
+        expect($objects)->not->toContain($large);
+    }
+});
+
+test('the skip workflow ignores every other comment', function (array $event) {
+    $run = skipRun();
+    $run->skip('images/a.png', $event);
+
+    expect($run->results)->toBe(['check' => 'skipped', 'skip' => 'skipped', 'reply' => 'skipped'])
+        ->and($run->calls('gh'))->toBe([]);
 })->with([
-    ['valid', null],
-    ['newline', null],
-    ['manual', null],
-    ['branch', null],
-    ['reader', 'Only users with repository write access'],
-    ['manual-reader', 'Only users with repository write access'],
-    ['closed', 'This command only works on open PRs in this repository.'],
-    ['fork', 'This command only works on open PRs in this repository.'],
-    ['manual-fork', 'This command only works on open PRs in this repository.'],
-    ['stale', 'The PR changed since this comment.'],
-    ['manual-stale', 'The PR changed since this comment.'],
-    ['source', 'This PR has no recorded original commit.'],
-    ['manual-source', 'This PR has no recorded original commit.'],
-    ['traversal', 'The comment must refer to an image inside the repository.'],
-    ['absolute', 'The comment must refer to an image inside the repository.'],
-    ['code', 'The comment must refer to an image inside the repository.'],
+    'another command' => [['github.event.comment.body' => 'glimpse hello']],
+    'more than the command' => [['github.event.comment.body' => 'glimpse skip all']],
+    'text around the command' => [['github.event.comment.body' => 'Please glimpse skip']],
+    'another event' => [['github.event_name' => 'issue_comment']],
 ]);
 
-test('the restore step commits only the selected image and baseline and refuses a changed remote head', function (bool $stale, string $branch) {
-    chdirWorkspace();
-    $git = function (array $arguments): string {
-        $process = new Process(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...$arguments], workspace());
-        $process->mustRun();
+test('the skip workflow ends quietly for everybody who cannot write', function (?string $permission, string $fails) {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $run->permissions = array_filter(['stranger' => $permission, 'writer' => 'admin']);
+    $run->ghFails = $fails;
+    // Not even a request that would be refused gets an answer.
+    $run->pulls[0]['state'] = 'closed';
+    $run->skip('images/a.png', ['github.event.comment.user.login' => 'stranger']);
 
-        return trim($process->getOutput());
-    };
-    $remote = $this->configHome.'/remote.git';
-    $git(['init', '--bare', $remote]);
-    $git(['init', '-b', $branch]);
-    $name = "images/a space\n\$(echo unsafe).png";
-    mkdir(workspace().'/images');
-    file_put_contents(workspace().'/'.$name, Images::png());
-    $git(['add', '--', $name]);
-    $git(['commit', '-qm', 'Original']);
-    $source = $git(['rev-parse', 'HEAD']);
-    file_put_contents(workspace().'/'.$name, Images::jpg());
-    $git(['add', '--', $name]);
-    $git(['commit', '-qm', 'Optimized']);
-    $head = $git(['rev-parse', 'HEAD']);
-    $git(['remote', 'add', 'origin', $remote]);
-    $git(['push', '-u', 'origin', 'HEAD']);
-    if ($stale) {
-        file_put_contents(workspace().'/new.txt', 'A newer edit');
-        $git(['add', 'new.txt']);
-        $git(['commit', '-qm', 'Newer edit']);
-        $git(['push', 'origin', 'HEAD']);
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'skipped', 'reply' => 'skipped'])
+        ->and($run->outputs)->toBe(['writer' => 'no', 'result' => '', 'blob' => '', 'xxh128' => ''])
+        ->and(implode('', $run->logs))->not->toContain('::')
+        ->and($run->replies)->toBe([])
+        ->and($run->head(PR_BRANCH))->toBe($head);
+})->with([
+    'read' => ['read', ''],
+    'triage' => ['triage', ''],
+    'none' => ['none', ''],
+    'an unknown user' => [null, ''],
+    'a request that fails' => ['write', 'permission'],
+]);
+
+test('the skip workflow works for everybody who can write', function (string $permission) {
+    $run = skipRun();
+    $run->permissions = ['writer' => $permission];
+    $run->skip('images/a.png');
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success']);
+})->with(['write', 'maintain', 'admin']);
+
+test('the check job refuses a request that cannot work', function (Closure $change, string $reply, string $path = 'images/a.png') {
+    $run = skipRun();
+    $change($run);
+    $head = $run->head(PR_BRANCH);
+    $run->skip($path);
+
+    expectRefusal($run, 'check', $head, $reply);
+    expect($run->outputs['blob'].$run->outputs['xxh128'])->toBe('');
+})->with(function () {
+    $pull = 'Not skipped: this only works on an open pull request with a branch in this repository.';
+    yield 'a closed PR' => [fn (OptimizeRun $run) => $run->pulls[0]['state'] = 'closed', $pull];
+    yield 'a fork' => [fn (OptimizeRun $run) => $run->pulls[0]['head']['repo']['full_name'] = 'fork/repo', $pull];
+    yield 'a deleted fork' => [fn (OptimizeRun $run) => $run->pulls[0]['head']['repo'] = null, $pull];
+
+    foreach (['no body' => null, 'no marker' => 'Some text', 'a short commit' => '<!-- glimpse-source: '.str_repeat('a', 39).' -->', 'a branch' => '<!-- glimpse-source: main -->'] as $name => $body) {
+        yield $name => [fn (OptimizeRun $run) => $run->pulls[0]['body'] = $body, 'Not skipped: the description of this pull request does not name the commit'];
     }
-    $remoteHead = $git(['--git-dir='.$remote, 'rev-parse', 'refs/heads/'.$branch]);
-    $git(['checkout', '--detach', $head]);
-    file_put_contents(workspace().'/unrelated.txt', 'Do not commit');
 
-    $step = workflowStep(workflow('skip-image.yml'), 'Restore the image and commit its skip entry');
-    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], workspace(), runnerWithCli(base_path('glimpse')) + [
-        'GLIMPSE_SKIP_SOURCE' => $source,
-        'GLIMPSE_SKIP_HEAD' => $head,
-        'GLIMPSE_SKIP_BRANCH' => $branch,
-        'GLIMPSE_SKIP_PATH' => $name,
-    ]);
-    $process->run();
+    $noImage = 'Not skipped: the original commit has no supported image at this path.';
+    $commit = function (array|Closure $change): Closure {
+        return fn (OptimizeRun $run) => $run->pulls[0]['body'] = '<!-- glimpse-source: '.$run->commit($change).' -->';
+    };
+    yield 'no original' => [$commit(['images/a.png' => null]), $noImage];
+    yield 'a symlink as original' => [$commit(function (string $root) {
+        unlink($root.'/images/a.png');
+        // What Git stores for this link looks like an image.
+        symlink('GIF89a', $root.'/images/a.png');
+    }), $noImage];
+    yield 'an original behind a symlink' => [$commit(function (string $root) {
+        rename($root.'/images', $root.'/real');
+        symlink('real', $root.'/images');
+    }), $noImage];
+    yield 'a directory as original' => [$commit(function (string $root) {
+        unlink($root.'/images/a.png');
+        mkdir($root.'/images/a.png');
+        file_put_contents($root.'/images/a.png/b.png', Images::png());
+    }), $noImage];
+    yield 'text as original' => [$commit(['images/a.png' => 'Some text']), $noImage];
+    yield 'an SVG as original' => [$commit(['images/a.png' => '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>']), $noImage];
+    yield 'an empty original' => [$commit(['images/a.png' => '']), $noImage];
 
-    expect($step['shell'])->toBe('bash')
-        ->and($process->isSuccessful())->toBe(! $stale, $process->getErrorOutput())
-        ->and(file_get_contents(workspace().'/'.$name))->toBe(Images::png())
-        ->and($git(['diff-tree', '--no-commit-id', '--name-only', '-r', '-z', 'HEAD']))
-        ->toBe('.glimpse-baseline.json'."\0".$name)
-        ->and(file_exists(workspace().'/unsafe'))->toBeFalse();
-    $updatedHead = $git(['--git-dir='.$remote, 'rev-parse', 'refs/heads/'.$branch]);
-    expect($updatedHead)->toBe($stale ? $remoteHead : $git(['rev-parse', 'HEAD']));
-})->with([[false, 'automation/glimpse-main'], [false, 'add-glimpse'], [true, 'add-glimpse']]);
+    foreach (['', '/images/a.png', 'images//a.png', 'images/a.png/', './images/a.png', 'images/../images/a.png', '../a.png', '.git/a.png', 'images/.git/a.png', 'images/.GIT/a.png', 'README.md', '.github/workflows/test.yml', 'images/a.png.txt', "images/a.png\n", 'images/a.svg', '.glimpse-baseline.json'] as $path) {
+        yield 'path '.json_encode($path) => [fn () => null, 'Not skipped: this comment is not on an AVIF, WebP, PNG, JPEG or GIF file.', $path];
+    }
+});
 
-test('the skip workflow replies to the comment that asked for it', function () {
-    $steps = workflowJob(workflow('skip-image.yml'))['steps'];
-    $script = end($steps)['with']['script'];
-    $harness = <<<'JS'
-const context = { repo: { owner: 'owner', repo: 'repo' }, issue: { number: 7 }, payload: { comment: { id: 42 } } };
-const github = { rest: { pulls: { createReplyForReviewComment: async (reply) => process.stdout.write(JSON.stringify(reply)) } } };
-JS;
-    $process = new Process(['node', '--input-type=module', '-e', $harness."\nawait (async () => {\n".$script."\n})();"]);
-    $process->mustRun();
+test('the skip job refuses what is wrong when its turn comes', function (Closure $meanwhile, string $reply) {
+    $run = skipRun();
+    $head = '';
+    $run->skip('images/a.png', meanwhile: function (OptimizeRun $run) use ($meanwhile, &$head) {
+        $meanwhile($run);
+        $head = $run->head(PR_BRANCH);
+    });
 
-    expect(json_decode($process->getOutput(), true))
-        ->toMatchArray(['owner' => 'owner', 'repo' => 'repo', 'pull_number' => 7, 'comment_id' => 42]);
+    expectRefusal($run, 'skip', $head, $reply);
+})->with(function () {
+    $pull = 'Not skipped: this only works on an open pull request with a branch in this repository.';
+    yield 'a closed PR' => [fn (OptimizeRun $run) => $run->pulls[0]['state'] = 'closed', $pull];
+    yield 'a fork' => [fn (OptimizeRun $run) => $run->pulls[0]['head']['repo']['full_name'] = 'fork/repo', $pull];
+    yield 'no marker' => [fn (OptimizeRun $run) => $run->pulls[0]['body'] = '', 'Not skipped: the description of this pull request does not name the commit'];
+
+    // The same original image in a commit that only one of the branches has.
+    $history = 'Not skipped: the original commit of this pull request is not in the history of both branches.';
+    $marker = fn (OptimizeRun $run, string $commit) => $run->pulls[0]['body'] = "<!-- glimpse-source: {$commit} -->";
+    yield 'a marker that only the destination branch has' => [fn (OptimizeRun $run) => $marker($run, $run->commit(['README.md' => 'New'])), $history];
+    yield 'a marker that only the PR branch has' => [function (OptimizeRun $run) use ($marker) {
+        $original = $run->commit(['images/a.png' => wasteful(Images::png())], PR_BRANCH);
+        $run->commit(['images/a.png' => Images::png()], PR_BRANCH);
+        $marker($run, $original);
+    }, $history];
+    yield 'a marker that nothing has' => [fn (OptimizeRun $run) => $marker($run, str_repeat('b', 40)), $history];
+
+    yield 'another original' => [function (OptimizeRun $run) use ($marker) {
+        $source = $run->commit(['images/a.png' => wasteful(wasteful(Images::png()))]);
+        $run->move(PR_BRANCH, $source);
+        $run->commit(['images/a.png' => Images::png()], PR_BRANCH);
+        $marker($run, $source);
+    }, CHANGED];
+    yield 'a changed image' => [fn (OptimizeRun $run) => $run->commit(['images/a.png' => Images::animatedGif()], PR_BRANCH), CHANGED];
+    // Without its entry, so the skip is not done yet, but nobody looked at this image.
+    yield 'an image that somebody else restored' => [fn (OptimizeRun $run) => $run->commit(['images/a.png' => wasteful(Images::png())], PR_BRANCH), CHANGED];
+
+    $file = 'Not skipped: the pull request branch has no regular file at this path, or a directory of the path is a symlink.';
+    yield 'a deleted image' => [fn (OptimizeRun $run) => $run->commit(['images/a.png' => null], PR_BRANCH), $file];
+    yield 'a symlink' => [fn (OptimizeRun $run) => $run->commit(function (string $root) {
+        unlink($root.'/images/a.png');
+        symlink('b.png', $root.'/images/a.png');
+    }, PR_BRANCH), $file];
+    yield 'a symlink as directory' => [fn (OptimizeRun $run) => $run->commit(function (string $root) {
+        rename($root.'/images', $root.'/real');
+        symlink('real', $root.'/images');
+    }, PR_BRANCH), $file];
+
+    $baseline = 'Not skipped: `.glimpse-baseline.json` on the pull request branch is a symlink or not in the format of Glimpse.';
+    yield 'a symlink as baseline' => [fn (OptimizeRun $run) => $run->commit(function (string $root) {
+        rename($root.'/.glimpse-baseline.json', $root.'/other.json');
+        symlink('other.json', $root.'/.glimpse-baseline.json');
+    }, PR_BRANCH), $baseline];
+    yield 'a directory as baseline' => [fn (OptimizeRun $run) => $run->commit(function (string $root) {
+        unlink($root.'/.glimpse-baseline.json');
+        mkdir($root.'/.glimpse-baseline.json');
+        file_put_contents($root.'/.glimpse-baseline.json/file', '');
+    }, PR_BRANCH), $baseline];
+});
+
+/** Baselines that the CLI does not accept. */
+dataset('malformed baselines', [
+    'not JSON' => ['{"files":'],
+    'text' => ['"files"'],
+    'a list' => ['[]'],
+    'null' => ['null'],
+    'without files' => ['{}'],
+    'two documents' => ['{"files":{}}{"files":{}}'],
+    'a list of entries' => ['{"files":[{"size":1,"xxh128":"a","via":"skip"}]}'],
+    'a path that is a number' => ['{"files":{"12":{"size":1,"xxh128":"a","via":"skip"}}}'],
+    'text as entry' => ['{"files":{"a.png":"skip"}}'],
+    'size in text' => ['{"files":{"a.png":{"size":"1","xxh128":"a","via":"skip"}}}'],
+    'size 1.5' => ['{"files":{"a.png":{"size":1.5,"xxh128":"a","via":"skip"}}}'],
+    'size 1.0' => ['{"files":{"a.png":{"size":1.0,"xxh128":"a","via":"skip"}}}'],
+    'no hash' => ['{"files":{"a.png":{"size":1,"via":"skip"}}}'],
+    'no origin' => ['{"files":{"a.png":{"size":1,"xxh128":"a"}}}'],
+    'invalid UTF-8' => ["{\"files\":{\"\xFF.png\":{\"size\":1,\"xxh128\":\"a\",\"via\":\"skip\"}}}"],
+]);
+
+test('the skip job refuses a baseline that the CLI does not accept either', function (string $contents) {
+    $run = skipRun();
+    $run->commit(['.glimpse-baseline.json' => $contents], PR_BRANCH);
+    $head = $run->head(PR_BRANCH);
+    $run->skip('images/a.png');
+
+    expectRefusal($run, 'skip', $head, 'Not skipped: `.glimpse-baseline.json` on the pull request branch is a symlink or not in the format of Glimpse.');
+    file_put_contents($this->configHome.'/baseline.json', $contents);
+    expect(fn () => BaselineFile::read($this->configHome.'/baseline.json'))->toThrow(ApiException::class);
+})->with('malformed baselines');
+
+test('the skip job writes the same baseline and the same image as the CLI', function (?string $contents) {
+    $run = skipRun();
+    $run->commit(['.glimpse-baseline.json' => $contents], PR_BRANCH);
+    $head = $run->head(PR_BRANCH);
+    $expected = $run->skipWithCli($head, 'images/a.png', $run->head('main'));
+    $run->skip('images/a.png');
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results['skip'])->toBe('success', implode("\n", $run->logs))
+        ->and($commit)->not->toBe($head)
+        ->and($run->file($commit, 'images/a.png'))->toBe($expected['image'])
+        ->and($run->file($commit, '.glimpse-baseline.json'))->toBe(['mode' => '100644', 'contents' => $expected['baseline']]);
+})->with([
+    'no baseline' => [null],
+    'an empty file' => [''],
+    'only a line break' => ["\n"],
+    'no entries' => ['{"files":{}}'],
+    'an empty list' => ['{"files":[]}'],
+    'an old _readme' => ['{"_readme":["Old text"],"files":{"images/a.png":{"size":1,"xxh128":"a","via":"optimize"}}}'],
+    'extra keys' => ['{"a":1,"files":{"z.png":{"via":"skip","b":[],"xxh128":"a","size":0}}}'],
+    // jq and PHP must agree on the order and on how to write each character.
+    'odd names' => [json_encode(['files' => array_fill_keys(
+        ['z.png', 'Z.png', 'images/a-b.png', 'images/a/b.png', 'images/a.jpg', 'é.png', 'ﬀ.png', '😀.png', "\u{E000}.png", '10.png', '9.png', 'a"b.png', 'a\\b.png', "a\nb\t\x01.png", '</a>&\'.png', '-a.png'],
+        ['size' => 12345678, 'xxh128' => str_repeat('a', 32), 'via' => 'analyze'],
+    )])],
+    'many entries' => [json_encode(['files' => array_combine(
+        array_map(fn (int $number): string => "images/{$number}.png", range(300, 1)),
+        array_fill(0, 300, ['size' => 1, 'xxh128' => str_repeat('a', 32), 'via' => 'optimize']),
+    )])],
+]);
+
+test('the skip workflow handles every file name', function (string $name) {
+    $run = skipRun([$name, 'images/b.png']);
+    $head = $run->head(PR_BRANCH);
+    $expected = $run->skipWithCli($head, './'.$name, $run->head('main'));
+    $run->skip($name);
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->changes($commit))->toEqualCanonicalizing(['.glimpse-baseline.json', $name])
+        ->and($run->file($commit, $name))->toBe($expected['image'])
+        ->and($run->file($commit, '.glimpse-baseline.json')['contents'])->toBe($expected['baseline'])
+        ->and($run->replies)->toBe([['501', SKIPPED]])
+        ->and(file_exists($run->directory('skip/workspace/unsafe')))->toBeFalse();
+})->with([
+    'a backslash' => 'images\\a.png',
+    'a space' => 'images/a space.png',
+    'a line break' => "images/a\nb.png",
+    'quotes' => 'images/"a\' b.png',
+    'a leading dash' => '-a.png',
+    'pathspec magic' => ':(glob)*.png',
+    'a glob' => 'images/[ab]*.png',
+    'a command' => 'images/$(touch unsafe)`touch unsafe`.png',
+    'non-ASCII letters' => 'images/фото é 😀.png',
+    'commas' => 'images/a,b,c.png',
+    'dots' => 'images/..a...png',
+    'an upper case extension' => 'images/a.PNG',
+]);
+
+test('the skip workflow keeps the mode of the image', function () {
+    $run = skipRun();
+    $run->commit(fn (string $root) => chmod($root.'/images/a.png', 0755), PR_BRANCH);
+    $run->skip('images/a.png');
+
+    expect($run->results['skip'])->toBe('success')
+        ->and($run->file(PR_BRANCH, 'images/a.png'))->toBe(['mode' => '100755', 'contents' => wasteful(Images::png())]);
+});
+
+test('two skips from the same review both work', function (string $first, string $second) {
+    $run = skipRun();
+    $review = ['github.event.comment.original_commit_id' => $run->head(PR_BRANCH)];
+    // Both are checked before the first one is carried out.
+    $run->skip($second, $review, function (OptimizeRun $run) use ($first, $review) {
+        $run->skip($first, $review);
+        expect($run->results['skip'])->toBe('success');
+    });
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->file(PR_BRANCH, 'images/a.png')['contents'])->toBe(wasteful(Images::png()))
+        ->and($run->file(PR_BRANCH, 'images/b.png')['contents'])->toBe(wasteful(Images::png()))
+        ->and(skipEntries($run))->toBe(['images/a.png' => 'skip', 'images/b.png' => 'skip'])
+        ->and($run->replies)->toBe([['501', SKIPPED], ['501', SKIPPED]]);
+})->with([['images/a.png', 'images/b.png'], ['images/b.png', 'images/a.png']]);
+
+test('a skip works after the optimization workflow replaced the branch, unless the image changed', function (bool $changed) {
+    $run = optimizeRun();
+    $run->run();
+    $before = $run->head(PR_BRANCH);
+    $run->skip('images/photo.png', meanwhile: function (OptimizeRun $run) use ($changed) {
+        $run->commit(['README.md' => 'Something else']);
+        if ($changed) {
+            $run->images['images/photo.png'] = Images::png()."\0";
+        }
+        $run->run();
+        expect($run->results)->toBe(['process' => 'success', 'publish' => 'success'], implode("\n", $run->logs));
+    });
+    $after = $run->head(PR_BRANCH);
+
+    // The commit of the review is on no branch any more.
+    expect($run->branchesWith($before))->toBe([]);
+    if ($changed) {
+        expectRefusal($run, 'skip', $after, CHANGED);
+    } else {
+        expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+            ->and($run->file(PR_BRANCH, 'images/photo.png')['contents'])->toBe(wasteful(Images::png()))
+            ->and(skipEntries($run))->toBe(['images/done.png' => 'optimize', 'images/photo.png' => 'skip']);
+    }
+})->with(['the same image' => false, 'another image' => true]);
+
+test('a commit of the review that GitHub does not have any more counts as another image', function () {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $run->skip('images/a.png', ['github.event.comment.original_commit_id' => str_repeat('b', 40)]);
+
+    expectRefusal($run, 'skip', $head, CHANGED);
+});
+
+test('a skip that is already there succeeds without a commit', function () {
+    $run = skipRun();
+    $review = ['github.event.comment.original_commit_id' => $run->head(PR_BRANCH)];
+    $run->skip('images/a.png', $review);
+    $head = $run->head(PR_BRANCH);
+    $run->skip('images/a.png', $review);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->head(PR_BRANCH))->toBe($head)
+        ->and($run->replies)->toBe([['501', SKIPPED], ['501', SKIPPED]]);
+});
+
+test('a skip of an unchanged original only adds the entry', function () {
+    $run = skipRun();
+    $run->commit(['images/a.png' => wasteful(Images::png()), '.glimpse-baseline.json' => baselineOf(['images/a.png' => [wasteful(Images::png()), 'analyze']])], PR_BRANCH);
+    $run->skip('images/a.png');
+
+    expect($run->results['skip'])->toBe('success')
+        ->and($run->changes($run->head(PR_BRANCH)))->toBe(['.glimpse-baseline.json'])
+        ->and(skipEntries($run))->toBe(['images/a.png' => 'skip']);
+});
+
+test('the skip job reads everything again when somebody pushes at the same time', function () {
+    $run = skipRun();
+    $theirs = $run->prepare(['README.md' => 'Mine', 'images/b.png' => wasteful(Images::png())], PR_BRANCH);
+    $run->beforePush = ['update-ref refs/heads/'.PR_BRANCH." {$theirs}"];
+    $run->skip('images/a.png');
+    $commit = $run->head(PR_BRANCH);
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'], implode("\n", $run->logs))
+        ->and($run->describe($commit, '%P'))->toBe($theirs)
+        ->and($run->changes($commit))->toBe(['.glimpse-baseline.json', 'images/a.png'])
+        ->and($run->file($commit, 'README.md')['contents'])->toBe('Mine')
+        ->and($run->replies)->toBe([['501', SKIPPED]]);
+});
+
+test('the second attempt of the skip job refuses an image that changed', function () {
+    $run = skipRun();
+    $theirs = $run->prepare(['images/a.png' => Images::animatedGif()], PR_BRANCH);
+    $run->beforePush = ['update-ref refs/heads/'.PR_BRANCH." {$theirs}"];
+    $run->skip('images/a.png');
+
+    expectRefusal($run, 'skip', $theirs, CHANGED);
+});
+
+test('the skip job stops after two attempts', function () {
+    $run = skipRun();
+    $first = $run->prepare(['README.md' => 'One'], PR_BRANCH);
+    $second = $run->prepare(['README.md' => 'Two'], PR_BRANCH);
+    $third = $run->prepare(['README.md' => 'Three'], PR_BRANCH);
+    $run->beforePush = array_map(fn (string $commit): string => 'update-ref refs/heads/'.PR_BRANCH." {$commit}", [$first, $second, $third]);
+    $run->skip('images/a.png');
+
+    expectRefusal($run, 'skip', $second, 'Not skipped: the pull request branch did not accept the commit');
+    expect($run->beforePush)->toHaveCount(1);
+});
+
+test('the skip job does not bring back a branch that somebody deletes at the same time', function () {
+    $run = skipRun();
+    $run->beforePush = ['update-ref -d refs/heads/'.PR_BRANCH];
+    $run->skip('images/a.png');
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'failure', 'reply' => 'success'])
+        ->and($run->branches())->toBe(['main'])
+        ->and($run->replies)->toBe([['501', UNFINISHED]]);
+});
+
+test('the skip job takes no other blob and no broken hash from the check job', function (string $output, string $value, string $reply) {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    $other = trim((new Process(['git', 'rev-parse', 'main:README.md'], $this->configHome.'/remote.git'))->mustRun()->getOutput());
+    $run->skip('images/a.png', handover: [$output => str_replace('README', $other, $value)]);
+
+    expectRefusal($run, 'skip', $head, $reply);
+})->with([
+    'another blob' => ['blob', 'README', CHANGED],
+    'no blob' => ['blob', '', UNFINISHED],
+    'a path as blob' => ['blob', 'main:README.md', UNFINISHED],
+    'no hash' => ['xxh128', '', UNFINISHED],
+    'a short hash' => ['xxh128', str_repeat('a', 31), UNFINISHED],
+    'text as hash' => ['xxh128', str_repeat('a', 32)."\n\",", UNFINISHED],
+    'a hash in capitals' => ['xxh128', str_repeat('A', 32), UNFINISHED],
+]);
+
+test('writers also get an answer when a job breaks', function (string $fails, array $results) {
+    $run = skipRun();
+    $head = $run->head(PR_BRANCH);
+    if ($fails === 'timeout') {
+        $run->skip('images/a.png', timeout: true);
+    } else {
+        $run->skip('images/a.png', meanwhile: function (OptimizeRun $run) {
+            $run->ghFails = 'pulls/7';
+        });
+    }
+
+    expect($run->results)->toBe($results)
+        ->and($run->head(PR_BRANCH))->toBe($head)
+        ->and($run->replies)->toBe($fails === 'timeout' ? [['501', UNFINISHED]] : []);
+})->with([
+    'a timeout' => ['timeout', ['check' => 'success', 'skip' => 'cancelled', 'reply' => 'success']],
+    // The reply fails here as well, which is only a warning.
+    'GitHub is down' => ['gh', ['check' => 'success', 'skip' => 'failure', 'reply' => 'success']],
+]);
+
+test('a check that breaks is answered too', function () {
+    $run = skipRun();
+    $run->ghFails = 'pulls/7';
+    $run->skip('images/a.png');
+    expect($run->results)->toBe(['check' => 'failure', 'skip' => 'skipped', 'reply' => 'success'])
+        ->and($run->logs['Reply to the comment'])->toContain('::warning::Could not reply to the comment.');
+
+    // A commit that GitHub does not have.
+    $run->ghFails = '';
+    $run->pulls[0]['body'] = '<!-- glimpse-source: '.str_repeat('b', 40).' -->';
+    $run->skip('images/a.png');
+    expectRefusal($run, 'check', $run->head(PR_BRANCH), UNFINISHED);
+});
+
+test('a reply that fails does not change the result', function () {
+    $run = skipRun();
+    $run->ghFails = 'replies';
+    $run->skip('images/a.png');
+
+    expect($run->results)->toBe(['check' => 'success', 'skip' => 'success', 'reply' => 'success'])
+        ->and($run->replies)->toBe([])
+        ->and($run->logs['Reply to the comment'])->toContain('::warning::Could not reply to the comment.');
+});
+
+test('the skip workflow answers a reply in the thread it belongs to', function () {
+    $run = skipRun();
+    $run->skip('images/a.png', ['github.event.comment.in_reply_to_id' => '42']);
+
+    expect($run->results['skip'])->toBe('success')
+        ->and($run->replies)->toBe([['42', SKIPPED]]);
+});
+
+test('every result of the skip workflow has its own answer', function () {
+    $workflow = workflow('skip-image.yml');
+    $scripts = fn (string $job): string => implode("\n", array_column(workflowJob($workflow, $job)['steps'], 'run'));
+    preg_match_all('/^ *refuse (\w+) \'|result=(\w+)\'/m', $scripts('check').$scripts('skip'), $results, PREG_SET_ORDER);
+    preg_match_all('/^ *(\w+)\) body=\'(.+)\' ;;$/m', $scripts('reply'), $answers);
+
+    expect(array_values(array_unique(array_map(fn (array $match): string => end($match), $results))))
+        ->toEqualCanonicalizing($answers[1])
+        ->and(array_unique($answers[2]))->toHaveCount(count($answers[1]));
 });
 
 test('the init template starts on a push to the listed branches and on a comment', function () {
