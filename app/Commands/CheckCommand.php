@@ -21,6 +21,7 @@ class CheckCommand extends GlimpseCommand
         {--threshold=10 : Flag images whose best-format estimated saving is at least this percent (0-100)}
         {--fix : Optimize flagged images in place after checking succeeds}
         {--quality= : Re-encode quality for --fix (omit to use the optimize default)}
+        {--skips-from= : With --fix, keep the images skipped in this other baseline file and record them in .glimpse-baseline.json}
         {--json : Print the results as JSON}';
 
     protected $description = 'Fail when images would benefit from optimization; built for CI';
@@ -35,20 +36,31 @@ class CheckCommand extends GlimpseCommand
                 throw new ApiException('--quality requires --fix.');
             }
 
+            $skipsFrom = $this->skipsFrom();
             $input = $this->inputArgument();
 
             [$dir, $files] = $this->collect($input);
 
             $skipped = 0;
+            $skips = $skipsFrom === null ? null : $this->loadSkips($skipsFrom, $input);
+            $carried = [];
 
             if (is_dir($input)) {
                 $root = Paths::root();
-                [$files, $skipped] = $this->partitionByBaseline(BaselineFile::load($root), $root, $input, $files);
+                $baseline = BaselineFile::load($root);
+
+                if ($skips !== null) {
+                    $carried = $this->carrySkips($baseline, $skips, $root, $input, $files);
+                }
+
+                [$files, $skipped] = $this->partitionByBaseline($baseline, $root, $input, $files);
             }
 
             if ($files === []) {
+                $kept = $this->saveSkips($skips, $carried);
+
                 $this->option('json')
-                    ? $this->emitJson([], [], 0, $threshold, $skipped)
+                    ? $this->emitJson([], [], 0, $threshold, $skipped, keptSkips: $kept)
                     : $this->info($skipped > 0
                         ? $this->allCoveredMessage($skipped)
                         : "No images found in {$input}.");
@@ -87,7 +99,9 @@ class CheckCommand extends GlimpseCommand
             )));
 
             if ($this->option('fix') && $failed === []) {
-                return $this->fix($dir, $offenders, count($rows), $threshold, $skipped, $quality);
+                $kept = $this->saveSkips($skips, $carried);
+
+                return $this->fix($dir, $offenders, count($rows), $threshold, $skipped, $quality, $kept);
             }
 
             $this->option('json')
@@ -101,7 +115,7 @@ class CheckCommand extends GlimpseCommand
     /**
      * @param  list<array<string, mixed>>  $offenders
      */
-    private function fix(string $dir, array $offenders, int $total, float $threshold, int $skipped, ?int $quality): int
+    private function fix(string $dir, array $offenders, int $total, float $threshold, int $skipped, ?int $quality, int $keptSkips): int
     {
         $fixed = [];
         $failed = [];
@@ -132,7 +146,7 @@ class CheckCommand extends GlimpseCommand
         }
 
         if ($this->option('json')) {
-            $this->emitJson($offenders, $failed, $total, $threshold, $skipped, $fixed);
+            $this->emitJson($offenders, $failed, $total, $threshold, $skipped, $fixed, $keptSkips);
         } else {
             $this->info(sprintf('Optimized %d %s.', count($fixed), Str::plural('image', count($fixed))));
 
@@ -142,6 +156,99 @@ class CheckCommand extends GlimpseCommand
         }
 
         return $failed === [] ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * The --skips-from path, or null when the option was not given. An
+     * option given without a value is refused instead of ignored: running
+     * on would optimize images somebody decided to keep.
+     */
+    private function skipsFrom(): ?string
+    {
+        $path = $this->option('skips-from');
+
+        if ($path === null && ! $this->input->hasParameterOption('--skips-from', true)) {
+            return null;
+        }
+
+        if (! $this->option('fix')) {
+            throw new ApiException('--skips-from requires --fix.');
+        }
+
+        if (! is_string($path) || $path === '') {
+            throw new ApiException('--skips-from requires a file.');
+        }
+
+        return $path;
+    }
+
+    private function loadSkips(string $path, string $input): BaselineFile
+    {
+        if (! is_dir($input) || Paths::keyPrefix(Paths::root(), $input) === null) {
+            throw new ApiException('--skips-from requires the input to be the current working directory or a directory inside it.');
+        }
+
+        return BaselineFile::read($path);
+    }
+
+    /**
+     * Take the skips over in memory, so the scan treats their images as
+     * covered. Nothing is written yet: saveSkips() does that once checking
+     * has succeeded.
+     *
+     * @param  list<string>  $files
+     * @return array<string, string>
+     */
+    private function carrySkips(BaselineFile $baseline, BaselineFile $skips, string $root, string $dir, array $files): array
+    {
+        $prefix = (string) Paths::keyPrefix($root, $dir);
+        $found = [];
+
+        foreach ($files as $path) {
+            $found[$prefix.Paths::relativePath($dir, $path)] = $path;
+        }
+
+        $carried = $baseline->carrySkips($skips, $found);
+
+        if ($carried !== [] && is_link($root.'/'.BaselineFile::FILENAME)) {
+            throw new ApiException('The baseline must not be a symlink. Nothing changed.');
+        }
+
+        return $carried;
+    }
+
+    /**
+     * Record the carried skips and return how many were written. The
+     * baseline is read again under its lock, so an entry another process
+     * wrote while the images were being checked is kept. A failure is
+     * thrown rather than reported as a warning, which stops the run before
+     * any image is optimized.
+     *
+     * @param  array<string, string>  $carried
+     */
+    private function saveSkips(?BaselineFile $skips, array $carried): int
+    {
+        if ($skips === null || $carried === []) {
+            return 0;
+        }
+
+        $root = Paths::root();
+        $baseline = BaselineFile::load($root, forUpdate: true);
+        $kept = count($baseline->carrySkips($skips, $carried));
+
+        // With nothing left to write, the lock goes with $baseline when
+        // this method returns.
+        if ($kept === 0) {
+            return 0;
+        }
+
+        $baseline->save($root);
+
+        if (! $this->option('json')) {
+            $this->line(sprintf('Kept %d %s from %s.', $kept, Str::plural('skip', $kept), (string) $this->skipsFrom()));
+        }
+
+        return $kept;
     }
 
     /**
@@ -225,7 +332,7 @@ class CheckCommand extends GlimpseCommand
      * @param  list<array<string, mixed>>  $failed
      * @param  list<string>  $fixed
      */
-    private function emitJson(array $offenders, array $failed, int $total, float $threshold, int $baselineSkipped, array $fixed = []): void
+    private function emitJson(array $offenders, array $failed, int $total, float $threshold, int $baselineSkipped, array $fixed = [], int $keptSkips = 0): void
     {
         $this->line((string) json_encode([
             'threshold' => $threshold,
@@ -234,6 +341,7 @@ class CheckCommand extends GlimpseCommand
             'files' => $offenders,
             'failed' => $failed,
             'baseline_skipped' => $baselineSkipped,
-        ] + ($this->option('fix') ? ['fixed' => $fixed] : []), JSON_UNESCAPED_SLASHES));
+        ] + ($this->option('fix') ? ['fixed' => $fixed] : [])
+            + ($this->option('skips-from') === null ? [] : ['kept_skips' => $keptSkips]), JSON_UNESCAPED_SLASHES));
     }
 }

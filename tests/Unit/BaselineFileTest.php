@@ -328,3 +328,54 @@ test('load fails loudly on a malformed baseline', function (string $content) {
     'entry missing via' => '{"files": {"a.png": {"size": 70, "xxh128": "abc"}}}',
     'entry with non-integer size' => '{"files": {"a.png": {"size": "70", "xxh128": "abc", "via": "analyze"}}}',
 ]);
+
+test('read loads a baseline under any name and treats an empty one as empty', function () {
+    $path = createImage('photo.png');
+    writeBaseline(['photo.png' => baselineEntry($path)]);
+    rename(baselinePath(), workspace().'/copy.json');
+    file_put_contents(workspace().'/empty.json', '');
+
+    expect(BaselineFile::read(workspace().'/copy.json')->skips('photo.png', $path))->toBeTrue()
+        ->and(BaselineFile::read(workspace().'/empty.json')->count())->toBe(0);
+});
+
+test('read fails loudly on a missing file, a directory, and a malformed file', function () {
+    writeMalformedBaseline();
+
+    expect(fn () => BaselineFile::read(workspace().'/missing.json'))->toThrow(ApiException::class, 'Could not read')
+        ->and(fn () => BaselineFile::read(workspace()))->toThrow(ApiException::class, 'Could not read')
+        ->and(fn () => BaselineFile::read(baselinePath()))->toThrow(ApiException::class, 'Malformed');
+});
+
+test('carrySkips takes only matching skips of the given files that are not covered yet', function () {
+    $files = [];
+
+    foreach (['skipped', 'analyzed', 'resized', 'rewritten', 'covered', 'stale', 'unlisted'] as $name) {
+        $files[$name.'.png'] = createImage($name.'.png');
+    }
+
+    $entries = array_map(fn (string $path) => baselineEntry($path, 'skip'), $files);
+    $entries['analyzed.png']['via'] = 'analyze';
+    $entries['resized.png']['size']++;
+    $entries['rewritten.png']['xxh128'] = hash('xxh128', 'other bytes');
+    writeBaseline($entries);
+    $source = BaselineFile::read(baselinePath());
+
+    writeBaseline([
+        'covered.png' => baselineEntry($files['covered.png'], 'optimize'),
+        'stale.png' => ['size' => 1, 'xxh128' => 'abc', 'via' => 'optimize'],
+    ]);
+    $baseline = BaselineFile::load(workspace(), forUpdate: true);
+    unset($files['unlisted.png']);
+
+    expect(array_keys($baseline->carrySkips($source, $files)))->toBe(['skipped.png', 'stale.png'])
+        ->and($baseline->carrySkips($source, $files))->toBe([]);
+
+    $baseline->save(workspace());
+
+    expect(baselineFiles())->toBe([
+        'covered.png' => baselineEntry($files['covered.png'], 'optimize'),
+        'skipped.png' => baselineEntry($files['skipped.png'], 'skip'),
+        'stale.png' => baselineEntry($files['stale.png'], 'skip'),
+    ]);
+});
