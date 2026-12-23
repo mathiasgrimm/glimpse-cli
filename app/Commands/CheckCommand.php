@@ -7,6 +7,7 @@ use MathiasGrimm\GlimpseCli\Commands\Concerns\AnalyzesImages;
 use MathiasGrimm\GlimpseCli\Support\BaselineFile;
 use MathiasGrimm\GlimpseCli\Support\ImageFinder;
 use MathiasGrimm\GlimpseCli\Support\Paths;
+use MathiasGrimm\GlimpseCli\Support\ProtectedFileException;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\Client;
 use MathiasGrimm\GlimpsePhp\SampleProbe;
@@ -40,6 +41,12 @@ class CheckCommand extends GlimpseCommand
             $input = $this->inputArgument();
 
             [$dir, $files] = $this->collect($input);
+
+            // Optimizing writes to a descriptor directly, without a copy of
+            // the old content to put back when the write fails.
+            if ($this->option('fix') && Paths::isDescriptor($input)) {
+                throw new ProtectedFileException("--fix cannot replace {$input}: it leads to an open file descriptor. Nothing changed.", $input);
+            }
 
             $skipped = 0;
             $skips = $skipsFrom === null ? null : $this->loadSkips($skipsFrom, $input);
@@ -281,7 +288,11 @@ class CheckCommand extends GlimpseCommand
         }
 
         if (is_file($input)) {
-            return [dirname($input), [$input]];
+            $dir = dirname($input);
+
+            // A bare name carries no directory, so it gets the one that
+            // dirname() reports: every path must lie inside the scan root.
+            return [$dir, [$dir === '.' ? './'.basename($input) : $input]];
         }
 
         throw new ApiException("File not found: {$input}");

@@ -5,6 +5,8 @@ namespace MathiasGrimm\GlimpseCli\Commands\Concerns;
 use Closure;
 use Illuminate\Http\Client\ConnectionException;
 use MathiasGrimm\GlimpseCli\Glimpse\Config;
+use MathiasGrimm\GlimpseCli\Support\Paths;
+use MathiasGrimm\GlimpseCli\Support\ProtectedFileException;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\AuthException;
 use MathiasGrimm\GlimpsePhp\ForbiddenException;
@@ -53,6 +55,10 @@ trait GuardsApiErrors
             $this->publicTokenHint();
 
             return self::FAILURE;
+        } catch (ProtectedFileException $e) {
+            $this->diagnostic($e->getMessage(), $e->path);
+
+            return self::FAILURE;
         } catch (ApiException $e) {
             $this->diagnostic($e->getMessage());
 
@@ -60,10 +66,24 @@ trait GuardsApiErrors
         }
     }
 
-    private function diagnostic(string $message): void
+    /**
+     * Print an error where the user sees it: on STDERR when STDOUT is meant
+     * for a machine, otherwise on STDOUT. A message about a protected file
+     * moves to the other stream when that one leads into the file, and is
+     * dropped when both do.
+     */
+    private function diagnostic(string $message, ?string $protectedPath = null): void
     {
         $machineOutput = ($this->hasOption('json') && $this->option('json'))
             || ($this->hasOption('output') && $this->option('output') === '-');
+
+        if ($protectedPath !== null && Paths::isOpenAs($protectedPath, $machineOutput ? STDERR : STDOUT)) {
+            if (Paths::isOpenAs($protectedPath, $machineOutput ? STDOUT : STDERR)) {
+                return;
+            }
+
+            $machineOutput = ! $machineOutput;
+        }
 
         if ($machineOutput) {
             fwrite(STDERR, $message.PHP_EOL);

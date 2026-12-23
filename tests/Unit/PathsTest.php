@@ -65,3 +65,72 @@ test('keyPrefix maps scan directories to root-relative key prefixes', function (
         ->and(Paths::keyPrefix(Paths::root(), workspace().'/sub\\deep'))->toBe('sub\\deep/')
         ->and(Paths::keyPrefix(Paths::root(), '/tmp'))->toBeNull();
 });
+
+test('sameFile compares the files, not the text of the paths', function () {
+    $photo = createImage('photo.png');
+    createImage('copy.png');
+    createImage('sub/photo.png');
+    chdirWorkspace();
+    symlink('photo.png', 'alias.png');
+    symlink('.', 'here');
+    link('photo.png', 'twin.png');
+
+    foreach (['photo.png', './photo.png', 'sub//../photo.png', $photo, 'alias.png', 'here/photo.png', 'twin.png'] as $path) {
+        expect(Paths::sameFile('photo.png', $path))->toBeTrue()
+            ->and(Paths::sameFile($path, 'photo.png'))->toBeTrue();
+    }
+
+    expect(Paths::sameFile('photo.png', 'copy.png'))->toBeFalse()
+        ->and(Paths::sameFile('photo.png', 'sub/photo.png'))->toBeFalse();
+});
+
+test('sameFile does not know when a path leads nowhere', function () {
+    createImage('photo.png');
+    chdirWorkspace();
+    symlink('missing.png', 'dangling.png');
+
+    expect(Paths::sameFile('photo.png', 'missing.png'))->toBeNull()
+        ->and(Paths::sameFile('missing.png', 'photo.png'))->toBeNull()
+        ->and(Paths::sameFile('photo.png', 'dangling.png'))->toBeNull()
+        ->and(Paths::sameFile('missing.png', 'missing.png'))->toBeNull();
+});
+
+test('isDescriptor recognizes the descriptors of a process, also through links', function () {
+    createImage('photo.png');
+    chdirWorkspace();
+    symlink('/dev/fd/3', 'direct.png');
+    symlink('./direct.png', 'indirect.png');
+    symlink('/dev', 'devices');
+    symlink('loop.png', 'loop.png');
+    symlink('photo.png', 'alias.png');
+
+    foreach (['/dev/stdin', '/dev/stdout', '/dev//stderr', '/dev/fd/3', '/proc/self/fd/1', '/proc/12/task/34/fd/5', 'direct.png', './indirect.png', 'devices/stdout'] as $path) {
+        expect(Paths::isDescriptor($path))->toBeTrue($path);
+    }
+
+    foreach (['photo.png', 'alias.png', 'loop.png', 'missing.png', '/dev/null', '/dev/shm/photo.png', '/dev/fd', 'stdout', 'fd/1'] as $path) {
+        expect(Paths::isDescriptor($path))->toBeFalse($path);
+    }
+});
+
+test('isOpenAs recognizes a stream that leads into the file', function () {
+    createImage('photo.png');
+    createImage('other.png');
+    chdirWorkspace();
+    symlink('photo.png', 'alias.png');
+    $stream = fopen('photo.png', 'r+');
+
+    expect(Paths::isOpenAs('./photo.png', $stream))->toBeTrue()
+        ->and(Paths::isOpenAs('alias.png', $stream))->toBeTrue()
+        ->and(Paths::isOpenAs('other.png', $stream))->toBeFalse()
+        ->and(Paths::isOpenAs('missing.png', $stream))->toBeFalse()
+        ->and(Paths::isOpenAs('photo.png', fopen('php://memory', 'r+')))->toBeFalse();
+
+    // A device is not a file, even when both sides lead to the same one.
+    expect(Paths::isOpenAs('/dev/null', fopen('/dev/null', 'r')))->toBeFalse();
+
+    fclose($stream);
+
+    expect(Paths::isOpenAs('photo.png', $stream))->toBeFalse()
+        ->and(Paths::isOpenAs('photo.png', null))->toBeFalse();
+});

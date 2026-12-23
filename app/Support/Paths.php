@@ -52,6 +52,91 @@ final class Paths
     }
 
     /**
+     * Whether two paths lead to one file on disk, however they are spelled:
+     * through a link, or in another letter case on a disk that ignores case.
+     * Null when the disk cannot tell, because a path does not resolve or the
+     * file system has no inode numbers. Compare with === so that an unknown
+     * answer never counts as the one that overwrites or deletes something.
+     */
+    public static function sameFile(string $first, string $second): ?bool
+    {
+        clearstatcache(true);
+
+        $firstReal = realpath($first);
+        $secondReal = realpath($second);
+
+        if ($firstReal === false || $secondReal === false) {
+            return null;
+        }
+
+        if ($firstReal === $secondReal) {
+            return true;
+        }
+
+        $firstStat = @stat($firstReal);
+        $secondStat = @stat($secondReal);
+
+        if ($firstStat === false || $secondStat === false || $firstStat['ino'] === 0 || $secondStat['ino'] === 0) {
+            return null;
+        }
+
+        return $firstStat['dev'] === $secondStat['dev'] && $firstStat['ino'] === $secondStat['ino'];
+    }
+
+    /**
+     * Whether an open stream, like STDOUT, leads into the regular file at
+     * the path. A closed stream or one that cannot be examined leads
+     * nowhere, and a terminal, a pipe or a device is not a file.
+     */
+    public static function isOpenAs(string $path, mixed $stream): bool
+    {
+        clearstatcache(true);
+
+        // macOS resolves a path like /dev/stdout to /dev/fd/N and reports
+        // another device number for the file there, so the descriptor itself
+        // is examined.
+        $descriptor = preg_match('#^/dev/fd/(\d+)$#D', (string) realpath($path), $matches) === 1
+            ? @fopen("php://fd/{$matches[1]}", 'r')
+            : false;
+
+        $file = $descriptor === false ? @stat($path) : fstat($descriptor);
+        $open = is_resource($stream) ? @fstat($stream) : false;
+
+        return $file !== false && $open !== false && $file['ino'] !== 0
+            && ($file['mode'] & 0170000) === 0100000
+            && $file['dev'] === $open['dev'] && $file['ino'] === $open['ino'];
+    }
+
+    /**
+     * Whether the path names an open descriptor of a process, like
+     * /dev/stdout or /dev/fd/3, directly or through links. The disk reports
+     * whatever the descriptor is connected to, so one that is redirected
+     * into a file looks like a regular file. The links are followed one by
+     * one because Linux resolves such a path all the way to that file.
+     */
+    public static function isDescriptor(string $path): bool
+    {
+        for ($hops = 0; $hops < 40; $hops++) {
+            $directory = rtrim(self::canonical(dirname($path)), '/');
+            $path = $directory.'/'.basename($path);
+
+            if (preg_match('#^/dev/(std(in|out|err)|fd/\d+)$|^/proc/(self|thread-self|\d+(/task/\d+)?)/fd/\d+$#D', $path) === 1) {
+                return true;
+            }
+
+            $target = is_link($path) ? @readlink($path) : false;
+
+            if ($target === false) {
+                return false;
+            }
+
+            $path = str_starts_with($target, '/') ? $target : $directory.'/'.$target;
+        }
+
+        return false;
+    }
+
+    /**
      * Whether the path lies strictly inside the directory. Both are
      * expected to be canonical absolute paths; separators are normalized
      * before comparing.
