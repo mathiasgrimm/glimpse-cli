@@ -666,11 +666,12 @@ test('a release is refused before it builds, commits or pushes anything', functi
 ]);
 
 test('the test script, which a release runs, is the only one without the time limit of Composer', function () {
-    $scripts = json_decode((string) file_get_contents(base_path('composer.json')), true)['scripts'];
+    ['scripts' => $scripts, 'config' => $config] = json_decode((string) file_get_contents(base_path('composer.json')), true);
 
     // It counts for everything after it, so it has to come first.
     expect($scripts['test'][0])->toBe('Composer\Config::disableProcessTimeout')
-        ->and(substr_count((string) json_encode($scripts), 'disableProcessTimeout'))->toBe(1);
+        ->and(substr_count((string) json_encode($scripts), 'disableProcessTimeout'))->toBe(1)
+        ->and($config)->not->toHaveKey('process-timeout');
 });
 
 test('the README recovers a release with the push of the Makefile', function () {
@@ -678,5 +679,5 @@ test('the README recovers a release with the push of the Makefile', function () 
 
     expect((string) file_get_contents(base_path('README.md')))
         ->toContain('push it with `'.$push[1].'`')
-        ->toContain('`git restore config/app.php box.json`');
+        ->toContain('Look at `git diff config/app.php box.json` first. If the changes come from the build, restore the files with `git restore config/app.php box.json`.');
 });

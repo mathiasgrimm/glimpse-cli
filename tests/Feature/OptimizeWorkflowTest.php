@@ -1063,6 +1063,7 @@ test('the reusable workflows run their steps in a safe order and never past a fa
     ['skip-image.yml', 'skip', ['Restore the image and commit its skip entry']],
     ['skip-image.yml', 'reply', ['Reply to the comment']],
     ['check-images.yml', 'check', [
+        'Refuse pull_request_target',
         'shivammathur/setup-php',
         'actions/checkout',
         'Move the CLI out of the workspace',
@@ -1218,7 +1219,8 @@ test('the optimization workflow runs check --fix and preserves its exit status',
     expect($step['shell'])->toBe('bash')
         ->and($process->getExitCode())->toBe($status, $process->getErrorOutput())
         ->and(json_decode(file_get_contents($this->configHome.'/calls'), true))
-        ->toBe(['arguments' => $expected, 'token' => 'personal-token'])
+        // The checkout of the caller, which has no path of its own.
+        ->toBe(['arguments' => $expected, 'token' => 'personal-token', 'directory' => realpath(workspace())])
         ->and(file_exists(workspace().'/unsafe'))->toBeFalse();
 })->with([0, 1, 2])->with([['', ''], ['', '0'], ['85', '25.5'], ['85; touch unsafe', '10']]);
 
@@ -1244,6 +1246,23 @@ test('the reusable check workflow checks out what GitHub chose for the event, wi
     // For a pull request that is the merge with its base, so there is no ref.
     expect(workflowCheckouts('check-images.yml')['caller'])->toBe(['persist-credentials' => false]);
 });
+
+test('the reusable check workflow refuses pull_request_target, which would not check the pull request', function (string $event, bool $refused) {
+    $step = workflowStep(workflow('check-images.yml'), 'Refuse pull_request_target');
+    $process = new Process(['bash', '-eo', 'pipefail', '-c', $step['run']], null, ['GITHUB_EVENT_NAME' => $event]);
+    $process->run();
+
+    expect($step)->not->toHaveKey('env')
+        ->and($process->getExitCode())->toBe($refused ? 1 : 0, $process->getErrorOutput())
+        ->and($process->getOutput())->toBe($refused
+            ? "::error::This workflow cannot check a pull request with pull_request_target, so call it with pull_request instead.\n"
+            : '');
+})->with([
+    ['pull_request_target', true],
+    ['pull_request', false],
+    ['push', false],
+    ['workflow_dispatch', false],
+]);
 
 test('the reusable check workflow describes its optional threshold and token like the optimization workflow', function () {
     $call = workflow('check-images.yml')['on']['workflow_call'];
@@ -1271,6 +1290,8 @@ test('the reusable check workflow runs check and preserves its exit status', fun
         ->and(json_decode(file_get_contents($this->configHome.'/calls'), true))->toBe([
             'arguments' => ['check', '.', ...($threshold === '' ? [] : ['--threshold='.$threshold])],
             'token' => $token,
+            // The checkout of the caller, which has no path of its own.
+            'directory' => realpath(workspace()),
         ])
         ->and(array_diff(scandir(workspace()), ['.', '..']))->toBe([]);
 })->with([0, 1, 2])->with([
@@ -1739,7 +1760,7 @@ test('the publish job writes only what the CLI can read', function (string $sear
     'another layout' => ['    ', ' '],
 ]);
 
-test('the publish job accepts every size that the CLI accepts, as long as its entry does not change', function (int $size) {
+test('the publish job accepts whole sizes of up to 18 digits, as long as their entry does not change', function (int $size) {
     $run = optimizeRun();
     $files = json_decode(baselineOf(['images/done.png' => [Images::png(), 'optimize']]), true)['files'];
     $files['images/old.png'] = ['size' => $size, 'xxh128' => 'a', 'via' => 'skip'];
