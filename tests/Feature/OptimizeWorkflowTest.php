@@ -3295,6 +3295,40 @@ test('the init template starts on a push to the listed branches and on a comment
         ->and(InitCommand::OPTIMIZE_TEMPLATE)->toContain("# List every branch whose images should be optimized.\n    branches: [main]\n");
 });
 
+test('the init template can only read, except in the two jobs that need more', function () {
+    $workflow = Yaml::parse(InitCommand::OPTIMIZE_TEMPLATE);
+    $write = ['contents' => 'write', 'pull-requests' => 'write'];
+
+    expect($workflow['permissions'])->toBe(['contents' => 'read'])
+        ->and(array_map(fn (array $job): ?array => $job['permissions'] ?? null, $workflow['jobs']))->toBe([
+            'optimize-images' => $write,
+            'skip-image' => $write,
+        ]);
+});
+
+// GitHub does not start a run when a nested job asks for more than its caller grants.
+test('each job of the init template grants exactly what the jobs of its reusable workflow ask for', function (string $name) {
+    $levels = ['none' => 0, 'read' => 1, 'write' => 2];
+    $caller = Yaml::parse(InitCommand::OPTIMIZE_TEMPLATE);
+    $job = $caller['jobs'][$name];
+
+    expect(preg_match('~^mathiasgrimm/glimpse-cli/\.github/workflows/([^@]+)@~', $job['uses'], $match))->toBe(1);
+    $called = workflow($match[1]);
+
+    $highest = [];
+    foreach ($called['jobs'] as $nested) {
+        // Without permissions of its own, a job has those of its workflow.
+        foreach ($nested['permissions'] ?? $called['permissions'] as $scope => $level) {
+            if ($levels[$level] > $levels[$highest[$scope] ?? 'none']) {
+                $highest[$scope] = $level;
+            }
+        }
+    }
+
+    expect($highest)->not->toBeEmpty()
+        ->and($job['permissions'] ?? $caller['permissions'])->toBeMapping($highest);
+})->with(array_keys(Yaml::parse(InitCommand::OPTIMIZE_TEMPLATE)['jobs']));
+
 test('this repository uses the workflow that init writes, but at the major tag', function () {
     $workflow = str_replace('@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0', '@v1', InitCommand::OPTIMIZE_TEMPLATE, $pins);
 

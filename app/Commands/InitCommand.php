@@ -142,20 +142,25 @@ class InitCommand extends Command
             types: [created]
 
         permissions:
-          contents: write
-          pull-requests: write
+          contents: read
 
         # In Settings → Actions → General → Workflow permissions, enable
         # "Allow GitHub Actions to create and approve pull requests".
         jobs:
           optimize-images:
             if: github.event_name == 'push'
+            permissions:
+              contents: write
+              pull-requests: write
             uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0
             secrets:
               GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }} # Optional
 
           skip-image:
             if: github.event_name == 'pull_request_review_comment' && startsWith(github.event.comment.body, 'glimpse ')
+            permissions:
+              contents: write
+              pull-requests: write
             uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0
         YAML;
 
