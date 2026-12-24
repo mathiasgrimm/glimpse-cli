@@ -63,6 +63,10 @@ dataset('scores', [
         scoreFields(98.5, 'MEASURED', 100, 'MEASURED'),
         'PSNR 98.50 dB, SSIMULACRA2 100.00',
     ],
+    'PSNR identical, SSIMULACRA2 failed' => [
+        scoreFields(null, 'IDENTICAL', null, 'FAILED'),
+        'PSNR no loss, SSIMULACRA2 not measured',
+    ],
     'an unknown status with a score' => [
         scoreFields(41.27, 'MEASURED', 76.23, 'ESTIMATED'),
         'PSNR 41.27 dB, SSIMULACRA2 76.23',
@@ -99,6 +103,42 @@ test('--json has both scores and both statuses when the API sends a status', fun
             ...($expected ?? $scores),
         ]);
 })->with('commands with scores')->with('scores');
+
+test('without a known status the output only has the scores that are there', function (string $command, array $options, string $output, array $response, string $summary, array $scores) {
+    fakeTransform($command, 'webp', $response);
+    $input = createImage('photo.png');
+    $path = dirname($input).'/'.$output;
+    $size = strlen(Images::jpg());
+
+    expect(Artisan::call($command, ['input' => $input] + $options))->toBe(0)
+        ->and(Artisan::output())->toBe("Wrote {$path} (image/webp, {$size} B, 1280x720{$summary})".PHP_EOL)
+        ->and(Artisan::call($command, ['input' => $input, '--json' => true, '--force' => true] + $options))->toBe(0)
+        ->and(json_decode(Artisan::output(), true))->toBe([
+            'output' => $path,
+            'format' => 'webp',
+            'mime_type' => 'image/webp',
+            'size' => $size,
+            'width' => 1280,
+            'height' => 720,
+            ...$scores,
+        ]);
+})->with('commands with scores')->with([
+    'no status, both scores 0' => [
+        ['psnr' => 0, 'ssimulacra2' => 0],
+        ', PSNR 0.00 dB, SSIMULACRA2 0.00',
+        ['psnr' => 0, 'ssimulacra2' => 0],
+    ],
+    'two unknown statuses with scores' => [
+        scoreFields(41.27, 'ESTIMATED', 76.23, 'ESTIMATED'),
+        ', PSNR 41.27 dB, SSIMULACRA2 76.23',
+        ['psnr' => 41.27, 'ssimulacra2' => 76.23],
+    ],
+    'two unknown statuses without scores' => [
+        scoreFields(null, 'SKIPPED', null, 'SKIPPED'),
+        '',
+        [],
+    ],
+]);
 
 test('the scores go to STDERR when the image goes to STDOUT', function (array $command, array $json, string $expected) {
     chdirWorkspace();

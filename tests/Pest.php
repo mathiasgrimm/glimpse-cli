@@ -292,7 +292,7 @@ function runInShell(string $script, string $format, array $command, array $envir
 {
     $process = new Process([
         'sh', '-c', $script, 'sh', PHP_BINARY, base_path('tests/Fixtures/run-image-command.php'), $format, ...$command,
-    ], workspace(), $environment + ['GLIMPSE_TOKEN' => 'test-token', 'GLIMPSE_API_URL' => false], timeout: 20);
+    ], workspace(), $environment + ['GLIMPSE_TOKEN' => 'test-token', 'GLIMPSE_API_URL' => false, 'SCORES' => false], timeout: 20);
     $process->run();
 
     return $process;
