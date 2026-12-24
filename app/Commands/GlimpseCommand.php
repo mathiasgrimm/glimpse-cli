@@ -10,6 +10,7 @@ use MathiasGrimm\GlimpseCli\Support\Paths;
 use MathiasGrimm\GlimpseCli\Support\ProtectedFileException;
 use MathiasGrimm\GlimpsePhp\ApiException;
 use MathiasGrimm\GlimpsePhp\ImageResult;
+use MathiasGrimm\GlimpsePhp\ScoreStatus;
 use Symfony\Component\Console\Output\OutputInterface;
 
 abstract class GlimpseCommand extends Command
@@ -295,13 +296,16 @@ abstract class GlimpseCommand extends Command
                 'height' => $result->height,
             ];
 
-            if ($result->psnr !== null) {
-                $payload['psnr'] = $result->psnr;
-            }
+            $scores = [
+                'psnr' => $result->psnr,
+                'psnr_status' => $result->psnrStatus?->value,
+                'ssimulacra2' => $result->ssimulacra2,
+                'ssimulacra2_status' => $result->ssimulacra2Status?->value,
+            ];
 
-            if ($result->ssimulacra2 !== null) {
-                $payload['ssimulacra2'] = $result->ssimulacra2;
-            }
+            $payload += $this->hasScoreStatus($result)
+                ? $scores
+                : array_filter($scores, fn (float|string|null $value): bool => $value !== null);
 
             $path === '-'
                 ? fwrite(STDERR, json_encode($payload, JSON_UNESCAPED_SLASHES).PHP_EOL)
@@ -311,17 +315,50 @@ abstract class GlimpseCommand extends Command
         }
 
         $summary = sprintf(
-            'Wrote %s (%s, %s, %dx%d%s%s)',
+            'Wrote %s (%s, %s, %dx%d%s)',
             $path === '-' ? 'stdout' : $path,
             $result->mimeType,
             $this->humanSize($result->size),
             $result->width,
             $result->height,
-            $result->psnr === null ? '' : sprintf(', PSNR %.2F dB', $result->psnr), // %.2F is locale-independent; %.2f would print a comma under some locales
-            $result->ssimulacra2 === null ? '' : sprintf(', SSIMULACRA2 %.2F', $result->ssimulacra2),
+            $this->scoreSummary($result),
         );
 
         $path === '-' ? fwrite(STDERR, $summary.PHP_EOL) : $this->info($summary);
+    }
+
+    /**
+     * Resize, thumbnail and older APIs send no status. Their output only has
+     * the scores that are there.
+     */
+    private function hasScoreStatus(ImageResult $result): bool
+    {
+        return $result->psnrStatus !== null || $result->ssimulacra2Status !== null;
+    }
+
+    private function scoreSummary(ImageResult $result): string
+    {
+        // %.2F is locale-independent; %.2f would print a comma under some locales.
+        $psnr = $result->psnr === null ? null : sprintf('%.2F dB', $result->psnr);
+        $ssimulacra2 = $result->ssimulacra2 === null ? null : sprintf('%.2F', $result->ssimulacra2);
+
+        if ($this->hasScoreStatus($result)) {
+            $psnr = $this->describeScore($psnr, $result->psnrStatus, 'no loss');
+            $ssimulacra2 = $this->describeScore($ssimulacra2, $result->ssimulacra2Status, '100.00');
+        }
+
+        return ($psnr === null ? '' : ", PSNR {$psnr}")
+            .($ssimulacra2 === null ? '' : ", SSIMULACRA2 {$ssimulacra2}");
+    }
+
+    private function describeScore(?string $score, ?ScoreStatus $status, string $identical): string
+    {
+        return match ($status) {
+            ScoreStatus::Identical => $identical,
+            ScoreStatus::Unsupported => 'not supported',
+            ScoreStatus::Failed => 'not measured',
+            ScoreStatus::Measured, null => $score ?? 'not measured',
+        };
     }
 
     protected function humanSize(int $bytes): string
