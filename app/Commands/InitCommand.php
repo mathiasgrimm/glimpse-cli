@@ -152,7 +152,7 @@ class InitCommand extends Command
             permissions:
               contents: write
               pull-requests: write
-            uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0
+            uses: mathiasgrimm/glimpse-cli/.github/workflows/optimize-images.yml@c37824217bc720cf48f491261090ca89184ee63a # v1.12.0
             secrets:
               GLIMPSE_TOKEN: ${{ secrets.GLIMPSE_TOKEN }} # Optional
 
@@ -161,7 +161,7 @@ class InitCommand extends Command
             permissions:
               contents: write
               pull-requests: write
-            uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0
+            uses: mathiasgrimm/glimpse-cli/.github/workflows/skip-image.yml@c37824217bc720cf48f491261090ca89184ee63a # v1.12.0
         YAML;
 
     /** The entry for a file that already has a list of updates. */
