@@ -5,6 +5,7 @@
  * flags every image and answers optimize and convert with 5000 bytes, so a
  * test can redirect the output of that process or cap how much it may write.
  * With REQUEST_LOG set, the URL of every request is added to that file.
+ * With SCORES set, that JSON object is added to the optimize or convert result.
  * Usage: php run-image-command.php <format of the result> <command> <arguments...>
  */
 
@@ -29,7 +30,7 @@ Http::fake(function (Request $request) use ($argv, $bytes) {
 
     return Http::response(['data' => str_ends_with($request->url(), '/analyze')
         ? [['format' => 'webp', 'size' => 10, 'saved' => 60, 'saved_percent' => 85.7, 'quality' => 85]]
-        : [
+        : json_decode(getenv('SCORES') ?: '{}', true) + [
             'output' => ['type' => 'BASE64', 'data' => base64_encode($bytes)],
             'format' => $argv[1], 'mime_type' => 'image/'.$argv[1],
             'size' => strlen($bytes), 'width' => 1, 'height' => 1,
