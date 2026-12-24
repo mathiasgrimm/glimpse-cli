@@ -3330,7 +3330,7 @@ test('each job of the init template grants exactly what the jobs of its reusable
 })->with(array_keys(Yaml::parse(InitCommand::OPTIMIZE_TEMPLATE)['jobs']));
 
 test('this repository uses the workflow that init writes, but at the major tag', function () {
-    $workflow = str_replace('@2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0', '@v1', InitCommand::OPTIMIZE_TEMPLATE, $pins);
+    $workflow = str_replace('@c37824217bc720cf48f491261090ca89184ee63a # v1.12.0', '@v1', InitCommand::OPTIMIZE_TEMPLATE, $pins);
 
     expect($pins)->toBe(2)
         ->and(file_get_contents(base_path(InitCommand::WORKFLOW_PATH)))->toBe($workflow."\n");
@@ -3341,7 +3341,7 @@ test('the init template calls the reusable workflows at the commit of a release 
     expect($matches)->toHaveCount(2);
     foreach ($matches as $match) {
         expect(file_get_contents(base_path($match[1])))->toContain('workflow_call:')
-            ->and($match[2])->toBe('2f4fe6897a8db3769338f5dbd8a5fe13f8505d73 # v1.11.0');
+            ->and($match[2])->toBe('c37824217bc720cf48f491261090ca89184ee63a # v1.12.0');
     }
     expect(InitCommand::OPTIMIZE_TEMPLATE)->not->toContain('runs-on:', 'steps:', 'script:', 'run:');
 });
